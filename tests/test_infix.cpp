@@ -386,7 +386,7 @@ TEST(FuzzyCandidates, AreTheWordsStartingWithAFormOneLetterAway) {
     idx.add_global(w, 1);
   }
   const unsigned letters = 3;
-  for (const std::string partial : {std::string{1, 2, 3, 1}, std::string{3, 3, 2, 2}, std::string{2, 1, 1, 3}}) {
+  for (const std::string & partial : {std::string{1, 2, 3, 1}, std::string{3, 3, 2, 2}, std::string{2, 1, 1, 3}}) {
     // the oracle: every form of `partial` with one letter deleted, swapped, replaced or added
     std::set<std::string> variants;
     for (std::size_t i = 0; i < partial.size(); ++i) {
