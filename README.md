@@ -1,7 +1,5 @@
 # qac — query autocomplete
 
-![qac!](qac.jpg)
-
 A C++17 library and REST server that completes what a user is typing from a pool of
 past queries: the **global** pool (what everybody searches) and the **user's own
 history**, ranked by frequency. Built for hundreds of millions of queries, UTF-8 text,
@@ -9,10 +7,14 @@ and updates while the server runs.
 
 * Dictionary and query index on a **hat-trie** (your fork, taken from the JamSpell submodule: `third_party/jamspell/third_party/hat-trie`).
   Every word is a `std::uint32_t` id; a query is a sequence of ids.
-* **Boost.Tokenizer** segments the input; a **custom alphabet** (≤255 letters, one byte
+* **Boost.Tokenizer** segments the input without copying strings (the token type is a view into
+  the decoded text, as in the fork's `TTokenizer`); a **custom alphabet** (≤255 letters, one byte
   per letter, case/accent folding) normalises it.
+* **Matches inside queries** through a positional inverted index, a **one-letter-off rescue**
+  for the word being typed, and precomputed lists for the most expensive lookups.
 * **Boost.Asio / Beast** HTTP server: I/O threads plus a separate worker `thread_pool`.
-* **Snapshot + write-ahead log** persistence with crash recovery.
+* **Snapshot + write-ahead log** persistence with crash recovery; log records are small message
+  structs written with cereal.
 * **Spell correction** through your JamSpell fork (`FixFragment`; always built in, used
   when the server is started with `--jamspell-model` and a request asks for it).
 * CMake build, one git submodule (JamSpell, with its own submodules), `flake.nix`.
@@ -62,11 +64,9 @@ GoogleTest (`find_package(GTest)`, as in the fork: Debian/Ubuntu `libgtest-dev`,
 treated as an untouched external dependency, so if that is still so it needs a fix there; use
 GCC until it is checked.
 
-**The fork's own build.** JamSpell `master` (90b9483) does not build from a fresh checkout on its
-own: `jamspell/CMakeLists.txt` adds `third_party/hat-trie/third_party/include` for array-hash, a
-directory that does not exist (it is `…/third_party/array-hash/include`). `cmake/jamspell`
-works around that, so qac builds with the fork untouched; the fix for the fork itself is
-`docs/jamspell-fork-array-hash-include.patch` (`git apply` it in the fork).
+**The fork's own build.** JamSpell `master` builds from a fresh checkout since `edd24bb` (earlier
+revisions added a non-existent array-hash include path, which this project used to work around in
+`cmake/jamspell`; the workaround is gone). Use `edd24bb` or newer.
 
 **JamSpell needs the `ru_RU.UTF-8` locale** on the machine that loads the model (the fork
 constructs `std::locale("ru_RU.UTF-8")`), and on the machine that builds and tests qac (the
@@ -126,11 +126,21 @@ count) are skipped and reported with their line numbers. An existing data direct
 replaced with `--overwrite`. A trailing `<TAB><digits>` is the count; use `--no-counts` if
 tabs followed by digits are part of your queries.
 
+**Speed.** On 1M lines of 3.5 words (one core, warm; `train1m` style data, vocabulary 100k):
+about 3.2 s and 1.5M heap allocations (237 MB allocated over the run), where it was 3.6-3.9 s and
+5.1M allocations (405 MB). Tokenizing and encoding takes 0.25 s including reading (was 0.42 s)
+and allocates nothing: one `ParsedText` is reused for every line, the token type of Boost.Tokenizer
+is a view into the decoded text, character classes are one table read, and the words are encoded
+straight into one buffer. The index insert reuses its scratch vectors and descends the trie once
+per query instead of twice. The snapshot is checksummed with the CRC32C instruction where there
+is one. Peak memory is unchanged (134 MiB). What is left is the insertion into the hat-trie
+(about 85% of the time); `docs/PROPOSALS.md` says what was and was not worth trying there.
+
 ## REST API
 
 | | |
 |---|---|
-| `GET /v1/complete?q=<text>[&n=10][&user=<id>&m=5][&correct=1][&rank=avg_word_freq][&tail=3][&min_tail=2]` | top-N global + top-M from the user's history |
+| `GET /v1/complete?q=<text>[&n=10][&user=<id>&m=5][&correct=1][&rank=avg_word_freq][&tail=3][&min_tail=2][&tail_below=n][&infix=1][&typo=1][&merge=specific\|score]` | top-N global + top-M from the user's history |
 | `POST /v1/queries` `{"query":"…","count":1}` | add to the global pool |
 | `POST /v1/users/{user}/queries` `{"query":"…","count":1,"also_global":false}` | add to a user's history |
 | `DELETE /v1/queries/{id}` | remove from the global pool |
@@ -158,9 +168,16 @@ $ curl 'localhost:8080/v1/complete?q=new+york+&n=2&user=42&m=2'
   the words each candidate consists of*; `rank=frequency` (the default) is the plain order above.
   See *Ranking by mean word frequency* below. The user's list is not affected.
 * `tail` and `min_tail` control the fallback for long inputs (see *Long inputs: the tail
-  fallback*); every suggestion carries `matched_words`, the number of the last words of the
-  input it matches. `input_truncated: true` appears when the input was longer than the limits
-  and only its end was used.
+  fallback*), `infix` the matches inside queries (*Matches inside queries*), `typo` the
+  one-letter-off rescue (*Typo rescue*), `tail_below` and `merge` how the lookups are put together
+  (*Putting the lookups together*). `input_truncated: true` appears when the input was longer
+  than the limits and only its end was used.
+* Every suggestion says what it matched: `matched_words` (how many of the last words of the input),
+  `matched_from` (where in the input the match starts, in Unicode code points) and, for a match
+  inside a query, `infix: true` and `completion`; for a one-letter-off match `fuzzy: true`.
+  **To apply a suggestion**, keep the input before `matched_from` and put `completion` (if there
+  is one, else `text`) in place of the rest. The demo page does exactly that. (A JavaScript client
+  counts code points with `Array.from(input)`.)
 * `truncated: true` means a scan budget ran out (see *Limits*), so the list may be approximate.
 * Errors are JSON `{"error":"bad_request","message":"…"}` with `400` (malformed input,
   including characters outside the alphabet), `404`, `405`, `409` (maintenance already
@@ -213,15 +230,75 @@ $ curl -G localhost:8080/v1/complete --data-urlencode 'q=Long time ago  far in t
 * **Cost.** Each extra lookup is a real scan, but one scan budget (`--max-visited`,
   `--max-user-visited`) is shared by all the lookups of a request, so the worst case does not
   grow with the number of steps; if it runs out, the remaining steps are skipped and
-  `truncated` is set. Each step has its own cache entry, so the same last words typed after
-  different beginnings are served from the cache. A lookup whose complete words start no stored
-  query costs one trie probe, not a dictionary scan.
+  `truncated` is set. The matches inside queries and the rescue below count against the same budget.
+  Each step has its own cache entry, so the same last words typed after different beginnings are
+  served from the cache. A lookup whose complete words start no stored query costs one trie
+  probe, not a dictionary scan.
 * **Spell correction.** With `correct=1` only the words a lookup can use are corrected: the
   last `tail` words of the input (the one being typed among them). Earlier words stay as typed.
   With `tail=0` all complete words are corrected, as before.
-* **What it does not do.** It still matches stored queries that *start with* the words, as the
-  whole index does. `foxes ju` finds `foxes juggernaut`, not `the quick foxes jump`; that would
-  need a word-position-independent index (see `docs/PROPOSALS.md`).
+* **What it does not do on its own.** The lookups above match stored queries that *start with*
+  the words: `foxes ju` finds `foxes juggernaut`, not `the quick foxes jump`. That is what the next
+  section adds.
+
+## Matches inside queries: the inverted index
+
+With `infix=1` (the default; `qac serve --no-infix` builds no index and spends nothing) a lookup
+also finds the stored queries that **contain** the typed words after their first word: `foxes ju`
+finds `the quick foxes jump`. The typed words have to occur consecutively and in order, and the
+word being typed is a prefix of the word right behind them (or, for a text ending in a
+separator, nothing has to follow).
+
+* **Order.** For every tail length (see *Long inputs*) the start-of-query matches come first, the
+  matches inside queries behind them, each group by frequency; a query is listed once, at its
+  most specific match. Every suggestion of this kind has `infix: true`, the words of the query
+  from where the typed words matched in `completion` (`foxes jump` for the example), and the whole
+  query in `text`. `matched_from` tells where the matched part of the input starts.
+* **The structure.** For every word a list of `(query id u32, position u8)`, 5 bytes per word
+  occurrence, appended when a query is created (ids only grow, so a list stays sorted), and one
+  frequency (u32) per query. A query that has left the pool is skipped by its frequency; one
+  that comes back gets a new id. **The rarest word of the typed phrase drives the scan**: its list
+  is read, a posting is skipped if the query is not in the pool, otherwise the query's word ids are
+  read and the phrase and the word behind it are checked. The scan is bounded by `--max-visited`
+  (postings read), shared with the other lookups of the request, and sets `truncated`; the
+  answer is exact if the list was read whole.
+* **Derived data.** Not saved: built with one pass over the queries at start-up (after the log is
+  replayed) and for the index that `optimize` swaps in, and kept current by every write.
+* **Memory** (1M synthetic queries, 3.5 words each, allocator-measured): the inverted index is
+  about 22 bytes per query (6.6 MiB for the 300k-query benchmark; 17 MiB per million when the
+  lists are exactly sized). The alternative that was measured first, storing every word suffix
+  (or every window of up to three words) of every query as extra trie keys, costs 126–131 MiB per
+  million queries on top of the 70 MiB of the query trie, because the cost is the number of
+  entries, not their length; it would have been faster to search and about 6–8 times larger.
+* **Limits.** Only the global list is searched this way (a user's history is small and is
+  scanned for the start of queries only). There has to be at least one complete word to anchor
+  the phrase: a lone word being typed (`min_tail=1`) is looked up from the start of queries only.
+  Positions are stored for the first 255 words of a query.
+
+## Typo rescue
+
+If a lookup of the global list found **nothing at all** and the word being typed has at least three
+letters, the lookups are repeated with that word changed by one letter: one deleted, two
+neighbours swapped, one replaced, or one added (any letter of the alphabet). The dictionary words
+that start with such a form (the most frequent first, at most `--max-candidates`) are looked up
+under the complete words of each tail, and the suggestions have `fuzzy: true`. It is a rescue, not a
+filler: it never adds to suggestions that were found, and it is bounded by 2000 dictionary
+probes (`truncated` if that is not enough). `typo=0` (or `qac serve --no-typo`, which makes that the
+default) switches it off. Words typed wrongly *before* the last one are the business of
+`correct=1`.
+
+## Putting the lookups together
+
+A request is a sequence of lookups: for each tail length its start-of-query matches, then its
+inside matches; then, if nothing was found, the one-letter-off ones.
+
+* **Specific first** (the default): the earlier lookups come first and the later ones only fill
+  what is left; after the first lookup the others run only while fewer than `min(n, tail_below)`
+  suggestions were found (`tail_below` defaults to `n`; `1` means "only if nothing was found";
+  the user list has the same rule with `m`).
+* **`merge=score`**: every lookup is run and the suggestions are ordered by *frequency × matched
+  words / typed words*, halved for a match inside a query and quartered for a one-letter-off
+  one. A frequent query that matched a little can then precede a rare one that matched everything.
 
 ## Hot-prefix table
 
@@ -231,8 +308,12 @@ approximate (`truncated`). The index keeps a **precomputed top list for each suc
 (`--hot-prefix-letters 2`, `--hot-prefix-top 100`):
 
 * It is used when nothing but one partial first word of up to `--hot-prefix-letters` letters
-  is typed, `n` is at most `--hot-prefix-top` and `rank=frequency`. Everything else, and
-  `rank=avg_word_freq`, is scanned as before.
+  is typed, or one **complete first word with nothing after it** (`weather `) if that word is one
+  of the `--hot-head-words` (default 1000) that start the most queries (chosen when the table is
+  built; 0 = no such lists), and `n` is at most `--hot-prefix-top`. Everything else is scanned as
+  before.
+* **`rank=avg_word_freq`** is answered from the same lists, among their queries: exact if a list
+  holds the whole set, otherwise the best of the most frequent ones, reported as `truncated`.
 * The answer is **exact** and nothing is scanned (`truncated` is false). The scan it replaces
   considers 64 dictionary words and a visit budget. Ties are broken the same way (older id first).
 * It is derived data, built with one pass over the query trie at start-up, after a restart and
@@ -243,6 +324,7 @@ approximate (`truncated`). The index keeps a **precomputed top list for each suc
   until a rebuild or a better query refills it.
 * The tail fallback with `min_tail=1` ends in exactly this lookup (the word being typed alone),
   which is what makes that setting affordable.
+* The table is a `tsl::robin_map` keyed by prefix (or by word id for the first words).
 * `GET /v1/stats` reports `hot_lookups`, `hot_prefixes` and `hot_entries`. `--hot-prefix-letters 0`
   switches it off. `qac complete` (one-off lookups) never builds it.
 * Memory: 8 bytes × 2 × `--hot-prefix-top` per prefix (1.6 KiB by default); there is one list
@@ -251,69 +333,47 @@ approximate (`truncated`). The index keeps a **precomputed top list for each suc
   about 0.1 µs each.
 
 Measured with `qac_bench` on 300k synthetic queries (vocabulary 100k, GCC 13, **one** core and
-one thread, cache off, `--tail 0` where not about the tail; not comparable with the table in
-*Limits*, which was measured on another machine with other settings):
+one thread, cache off; not comparable with the table in *Limits*, which was measured on another
+machine with other settings). Lookups of 1-2 letters of a first word (`--short-partials`):
 
-| lookups of 1–2 letters of a first word (`--short-partials`) | lookups/s | p50 | p99 | `truncated` |
+| | lookups/s | p50 | p99 | `truncated` |
 |---|---|---|---|---|
-| `--hot-prefix-letters 0` (scan) | 1.5k | 440 µs | 2.1 ms | 100% |
-| `--hot-prefix-letters 2` | 607k | 1.4 µs | 3.7 µs | 0% |
+| frequency ranking, scan (`--hot-prefix-letters 0`) | 1.5k | 440 µs | 2.1 ms | 100% |
+| frequency ranking, hot lists | 570k | 1.4 µs | 2.8 µs | 0% |
+| `rank=avg_word_freq`, scan | 0.55k | 1.24 ms | 6.4 ms | 100% |
+| `rank=avg_word_freq`, hot lists | 89k | 8.8 µs | 43 µs | 100% (approximate: the lists do not hold the whole set) |
 
-| tail fallback (`--hot-prefix-letters 2`) | lookups/s | p50 | p99 | no result |
-|---|---|---|---|---|
-| normal mix, `--tail 0` | 12.4k | 15 µs | 956 µs | 1.9% |
-| normal mix, `--tail 3` | 11.5k | 18 µs | 897 µs | 0.8% |
-| 5 random known words in front (`--junk-words 5`), `--tail 0` | 276k | 2.5 µs | 8 µs | 100% |
-| 5 random known words in front, `--tail 3` | 24k | 13 µs | 302 µs | 44% |
+The features that find more than the start of a query, on the same data:
 
-The last two rows are the price of finding something instead of nothing: those lookups now do
-real scans. (The remaining 44% are inputs whose last three words still include the unrelated
-words, because the real part of the input was shorter than that.)
+| lookups | features | lookups/s | p50 | p99 | no result |
+|---|---|---|---|---|---|
+| normal mix (prefixes of stored queries) | start of query only | 13.3k | 14.5 µs | 885 µs | 0% |
+| | all (inside matches, rescue) | 6.8k | 22.6 µs | 1.7 ms | 0% |
+| 5 random known words in front | start of query only | 28.6k | 10.3 µs | 254 µs | 42.9% |
+| | + inside matches | 9.4k | 19.9 µs | 1.6 ms | 31.7% |
+| | + rescue | 5.8k | 42.7 µs | 1.8 ms | 31.2% |
+| typed from the middle of a query (`--inside`) | start of query only | 13.1k | 40.6 µs | 378 µs | 38.7% |
+| | + inside matches | 5.4k | 61 µs | 2.0 ms | 0.0% |
 
-## Ranking by mean word frequency
-
-Request parameter `rank=avg_word_freq` (CLI: `qac complete --rank avg_word_freq`, demo page:
-the "global ranking" selector). For every candidate of the global pool the **mean of the
-frequencies of its words** is computed, and the N candidates with the highest mean are returned.
-
-* The frequency of a *word* is the number of times it occurs in the global pool, counting each
-  query as many times as its own frequency, and each occurrence inside a query (a word that
-  appears twice in a query counts twice). It follows every add and remove, and is the same
-  number the engine already keeps to pick dictionary words for a partial last word.
-* All words of the candidate count, including the ones already typed.
-* Example: `apple`×100, `apple pie`×10, `apple juice`×1 and `juice`×1000. The words have the
-  frequencies apple 112, pie 10, juice 1001, so for `apple ` the means are `apple juice` 556.5,
-  `apple` 112, `apple pie` 61; by query frequency `apple juice` would come last.
-* Ties are broken by the query's own frequency, then by the older id. Means are compared as exact
-  fractions, not floating point, so the order is deterministic.
-* Each global suggestion then carries `"score"`: the mean (absent in the default mode).
-  `freq` is still the query's own frequency.
-* It scans the same entries and obeys the same budgets as the default ranking (`truncated` is
-  unchanged) but costs more per entry, see *Limits*. The result cache keeps the two rankings apart.
-
-## Alphabet
-
-`data/alphabet.txt` (own format, not JamSpell's):
-
-```
-# a letter class: all characters are the same letter; the first is the canonical form
-a A
-е Е ё Ё
-ß ẞ
-@separators . , ; : ! ? ( ) " - _ …
-```
-
-Up to 255 classes (one byte each, code 0 reserved), `U+XXXX` notation allowed.
-Whitespace always separates words. A character that is neither a letter nor a separator
-makes the query malformed. The alphabet's fingerprint is stored in snapshots and the WAL,
-so data built with one alphabet is refused under another. The language-agnostic default covers
-English, Russian, German, Spanish and French letters and digits.
+The inverted index is 6.6 MiB of the 56 MiB resident set here (49 MiB without it) and adds 0.03-0.1 s
+to the start-up of this 300k-query index. The inside matches are what costs the lookups/s: the
+posting list of the rarest typed word is read in full. What finds a result for the 31% that remain
+in the junk-word rows is not a feature but a longer input: their last three words still include
+the unrelated ones, because the real part of the input was shorter than that. The normal mix is
+faster than before these features existed (11.5k/s) because of the exact subtree scans and the head
+lists (`exact subtree scans`, `hot lookups` in the benchmark's last line).
 
 ## Persistence and operation
 
 * **One owner per data directory** (`LOCK`, a kernel file lock that dies with the process).
 * Every write is appended to the **WAL** (`wal-*.log`, CRC-protected records, fsync policy
-  `always | interval (100 ms) | never`) *before* it is applied. After a crash the snapshot is
+  `always | interval (100 ms) | never`) *before* it is applied. A record is a small struct per kind
+  of write (`wal::AddGlobal`, `AddUser`, `RemoveGlobal`, `RemoveUser`, a `std::variant`) written
+  with cereal's binary archive, so the bytes are native-endian and not portable; the segment
+  header carries a byte-order probe and refuses a log from a machine of the other order. Logs of
+  the older format (`QACWAL01`) are **not read**: the server stops with a message that says so.
+  Start the previous version once and let it take a snapshot (or remove the segments if the latest
+  snapshot already covers them), then start this one. After a crash the snapshot is
   loaded and the WAL replayed; a torn tail record is discarded, damage elsewhere is an error.
 * **Snapshots** (`snapshot.bin`, cereal binary + CRC-32C, verified before parsing) are written
   every 15 minutes, when the WAL reaches 1 GiB, on `SIGTERM`/`SIGINT` and on
@@ -341,7 +401,10 @@ English, Russian, German, Spanish and French letters and digits.
   before it existed). Top-N by frequency under a
   prefix means scanning that prefix's subtree; budgets (`--max-visited`,
   `--max-user-visited`, `--max-candidates`) bound the work and set `truncated`. For a partial
-  last word only the 64 most frequent matching dictionary words are tried.
+  last word only the 64 most frequent matching dictionary words are tried, **except** after
+  complete words whose subtree is small: if the complete words start at most 2048 stored queries
+  (`ScanLimits::exact_scan`) they are scanned whole, whatever the word being typed, and the answer
+  is exact (`exact_scans` in `/v1/stats`).
   Measured with `qac_bench` (1M synthetic queries, GCC 13, 2 cores, one thread, prefixes cut at
   random positions so 1–2 letter prefixes are over-represented; real logs will differ):
 
@@ -388,7 +451,7 @@ English, Russian, German, Spanish and French letters and digits.
 ## Tests and tools
 
 ```sh
-ctest --test-dir build -j2        # 240+ tests: index (with brute-force oracles), hot-prefix table, tail fallback, text, WAL, snapshots, engine (fork and
+ctest --test-dir build -j2        # 280+ tests: index (with brute-force oracles), hot-prefix table, tail fallback, text, WAL, snapshots, engine (fork and
                                   # inline modes, crash, concurrency), train, REST, HTTP, JamSpell
 build/qac_bench --queries 1000000 # synthetic benchmark: training, lookups on 1/2/4 threads
 ```
@@ -406,7 +469,7 @@ src/main.cpp          the qac command
 cmake/jamspell/       build shim for the JamSpell fork (see the comment inside)
 web/index.html        demo page, compiled into the binary
 data/                 alphabet.txt, sample_queries.txt
-docs/                 PROPOSALS.md (ideas not implemented), the patch for the fork's own build
+docs/                 PROPOSALS.md: what became of the proposals, and what is still open
 tests/, bench/        GoogleTest suite and benchmark
 nix/, flake.nix       package, NixOS module, dev shell
 third_party/          one submodule, jamspell, with hat-trie, array-hash, cereal, robin-map nested in it

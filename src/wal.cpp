@@ -5,13 +5,86 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <istream>
+#include <ostream>
 #include <stdexcept>
+#include <streambuf>
 
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cereal/archives/binary.hpp>
+#include <cereal/types/variant.hpp>
+
 #include "qac/crc32c.hpp"
+
+// How the messages are written. Found by argument-dependent lookup, hence in qac::wal. The
+// words are written compactly (one byte for the count and for each length, which the limits
+// guarantee to be enough) instead of with cereal's 8 byte sizes; every other field is plain.
+namespace qac::wal {
+
+template <class Archive>
+void save_words(Archive& ar, const std::vector<std::string>& words) {
+  if (words.size() > 255) throw std::length_error("WAL record with more than 255 words");
+  ar(static_cast<std::uint8_t>(words.size()));
+  for (const auto& w : words) {
+    if (w.size() > 255) throw std::length_error("WAL record with a word of more than 255 letters");
+    ar(static_cast<std::uint8_t>(w.size()));
+    ar(cereal::binary_data(w.data(), w.size()));
+  }
+}
+
+template <class Archive>
+void load_words(Archive& ar, std::vector<std::string>& words) {
+  std::uint8_t n = 0;
+  ar(n);
+  if (n == 0) throw cereal::Exception("WAL record without words");
+  words.assign(n, {});
+  for (auto& w : words) {
+    std::uint8_t len = 0;
+    ar(len);
+    if (len == 0) throw cereal::Exception("WAL record with an empty word");
+    w.resize(len);
+    ar(cereal::binary_data(w.data(), len));
+  }
+}
+
+template <class Archive>
+void save(Archive& ar, const AddGlobal& m) {
+  ar(m.count);
+  save_words(ar, m.words);
+}
+template <class Archive>
+void load(Archive& ar, AddGlobal& m) {
+  ar(m.count);
+  load_words(ar, m.words);
+}
+
+template <class Archive>
+void save(Archive& ar, const AddUser& m) {
+  ar(m.user, m.count, m.timestamp, static_cast<std::uint8_t>(m.also_global ? 1 : 0));
+  save_words(ar, m.words);
+}
+template <class Archive>
+void load(Archive& ar, AddUser& m) {
+  std::uint8_t also = 0;
+  ar(m.user, m.count, m.timestamp, also);
+  m.also_global = also != 0;
+  load_words(ar, m.words);
+}
+
+template <class Archive>
+void serialize(Archive& ar, RemoveGlobal& m) {
+  ar(m.id);
+}
+
+template <class Archive>
+void serialize(Archive& ar, RemoveUser& m) {
+  ar(m.user, m.id);
+}
+
+}  // namespace qac::wal
 
 namespace qac {
 
@@ -19,8 +92,10 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr std::uint64_t kSegmentMagic = 0x31304C4157434151ull;  // "QACWAL01"
-constexpr std::size_t kHeaderBytes = 8 + 8 + 8 + 4;
+constexpr std::uint64_t kSegmentMagic = 0x32304C4157434151ull;     // "QACWAL02"
+constexpr std::uint64_t kOldSegmentMagic = 0x31304C4157434151ull;  // "QACWAL01": the hand-written format
+constexpr std::uint32_t kByteOrderProbe = 0x01020304u;
+constexpr std::size_t kHeaderBytes = 8 + 8 + 8 + 4 + 4;
 constexpr std::uint32_t kMaxPayload = 1u << 20;  // far above any valid record
 
 template <class T>
@@ -28,27 +103,33 @@ void put(std::string& out, T v) {
   out.append(reinterpret_cast<const char*>(&v), sizeof v);
 }
 
-class Cursor {
+// A std::streambuf that appends to a std::string: lets a cereal archive write straight into
+// the buffer the record is assembled in.
+class StringSink : public std::streambuf {
  public:
-  explicit Cursor(std::string_view s) : p_(s.data()), end_(s.data() + s.size()) {}
-  template <class T>
-  bool get(T& v) {
-    if (static_cast<std::size_t>(end_ - p_) < sizeof v) return false;
-    std::memcpy(&v, p_, sizeof v);
-    p_ += sizeof v;
-    return true;
+  explicit StringSink(std::string& out) : out_(out) {}
+
+ protected:
+  std::streamsize xsputn(const char* s, std::streamsize n) override {
+    out_.append(s, static_cast<std::size_t>(n));
+    return n;
   }
-  bool bytes(std::string& out, std::size_t n) {
-    if (static_cast<std::size_t>(end_ - p_) < n) return false;
-    out.assign(p_, n);
-    p_ += n;
-    return true;
+  int_type overflow(int_type ch) override {
+    if (!traits_type::eq_int_type(ch, traits_type::eof())) out_.push_back(traits_type::to_char_type(ch));
+    return traits_type::not_eof(ch);
   }
-  bool done() const { return p_ == end_; }
 
  private:
-  const char* p_;
-  const char* end_;
+  std::string& out_;
+};
+
+// A std::streambuf that reads from memory.
+class MemorySource : public std::streambuf {
+ public:
+  explicit MemorySource(std::string_view s) {
+    char* p = const_cast<char*>(s.data());  // never written through: this is an input buffer
+    setg(p, p, p + s.size());
+  }
 };
 
 std::string segment_name(std::uint64_t first_seq) {
@@ -57,81 +138,27 @@ std::string segment_name(std::uint64_t first_seq) {
   return buf;
 }
 
-void put_words(std::string& out, const std::vector<std::string>& words) {
-  put<std::uint8_t>(out, static_cast<std::uint8_t>(words.size()));
-  for (const auto& w : words) {
-    put<std::uint8_t>(out, static_cast<std::uint8_t>(w.size()));
-    out += w;
-  }
-}
-
-bool get_words(Cursor& c, std::vector<std::string>& words) {
-  std::uint8_t n = 0;
-  if (!c.get(n) || n == 0) return false;
-  words.assign(n, {});
-  for (auto& w : words) {
-    std::uint8_t len = 0;
-    if (!c.get(len) || len == 0 || !c.bytes(w, len)) return false;
-  }
-  return true;
-}
-
 }  // namespace
 
 void encode_wal_payload(const WalRecord& rec, std::string& out) {
   out.clear();
-  put<std::uint64_t>(out, rec.seq);
-  put<std::uint8_t>(out, static_cast<std::uint8_t>(rec.op));
-  switch (rec.op) {
-    case WalOp::AddGlobal:
-      put<std::uint32_t>(out, rec.count);
-      put_words(out, rec.words);
-      break;
-    case WalOp::AddUser:
-      put<std::uint32_t>(out, rec.user);
-      put<std::uint32_t>(out, rec.count);
-      put<std::uint32_t>(out, rec.timestamp);
-      put<std::uint8_t>(out, rec.also_global ? 1 : 0);
-      put_words(out, rec.words);
-      break;
-    case WalOp::RemoveGlobal:
-      put<std::uint32_t>(out, rec.id);
-      break;
-    case WalOp::RemoveUser:
-      put<std::uint32_t>(out, rec.user);
-      put<std::uint32_t>(out, rec.id);
-      break;
-  }
+  StringSink sink(out);
+  std::ostream os(&sink);
+  cereal::BinaryOutputArchive ar(os);
+  ar(rec.seq, rec.message);
 }
 
 bool decode_wal_payload(std::string_view payload, WalRecord& rec) {
-  Cursor c(payload);
-  std::uint8_t op = 0;
   rec = WalRecord{};
-  if (!c.get(rec.seq) || !c.get(op)) return false;
-  rec.op = static_cast<WalOp>(op);
-  switch (rec.op) {
-    case WalOp::AddGlobal:
-      if (!c.get(rec.count) || !get_words(c, rec.words)) return false;
-      break;
-    case WalOp::AddUser: {
-      std::uint8_t also = 0;
-      if (!c.get(rec.user) || !c.get(rec.count) || !c.get(rec.timestamp) || !c.get(also) ||
-          !get_words(c, rec.words))
-        return false;
-      rec.also_global = also != 0;
-      break;
-    }
-    case WalOp::RemoveGlobal:
-      if (!c.get(rec.id)) return false;
-      break;
-    case WalOp::RemoveUser:
-      if (!c.get(rec.user) || !c.get(rec.id)) return false;
-      break;
-    default:
-      return false;
+  MemorySource source(payload);
+  std::istream is(&source);
+  try {
+    cereal::BinaryInputArchive ar(is);
+    ar(rec.seq, rec.message);
+  } catch (const cereal::Exception&) {
+    return false;  // truncated, or a message kind this version does not know
   }
-  return c.done();
+  return is.peek() == std::char_traits<char>::eof();  // nothing may follow the record
 }
 
 bool parse_fsync_policy(const std::string& s, FsyncPolicy& out) {
@@ -177,6 +204,7 @@ void WalWriter::write_header_locked(std::uint64_t first_seq) {
   put<std::uint64_t>(h, kSegmentMagic);
   put<std::uint64_t>(h, fingerprint_);
   put<std::uint64_t>(h, first_seq);
+  put<std::uint32_t>(h, kByteOrderProbe);
   put<std::uint32_t>(h, crc32c(h.data(), h.size()));
   write_all(fd_.get(), h.data(), h.size());
   current_bytes_ = h.size();
@@ -207,15 +235,17 @@ void WalWriter::open_segment(std::uint64_t first_seq) {
 void WalWriter::append(const WalRecord& rec) {
   std::lock_guard<std::mutex> lock(mu_);
   if (!fd_.valid()) throw std::runtime_error("WAL is not open");
-  scratch_.clear();
-  scratch_.resize(8);  // room for [length][crc]
-  std::string payload;
-  encode_wal_payload(rec, payload);
-  const auto len = static_cast<std::uint32_t>(payload.size());
-  const std::uint32_t crc = crc32c(payload.data(), payload.size());
+  scratch_.assign(8, '\0');  // room for [length][crc]; the payload follows
+  {
+    StringSink sink(scratch_);
+    std::ostream os(&sink);
+    cereal::BinaryOutputArchive ar(os);
+    ar(rec.seq, rec.message);
+  }
+  const auto len = static_cast<std::uint32_t>(scratch_.size() - 8);
+  const std::uint32_t crc = crc32c(scratch_.data() + 8, len);
   std::memcpy(scratch_.data(), &len, 4);
   std::memcpy(scratch_.data() + 4, &crc, 4);
-  scratch_ += payload;
   write_all(fd_.get(), scratch_.data(), scratch_.size());  // one write: records are not interleaved
   current_bytes_ += scratch_.size();
   dirty_ = true;
@@ -316,18 +346,30 @@ WalReader::Result WalReader::read_more(const std::function<void(const WalRecord&
 
     bool torn = false;
     if (cur_offset_ == 0) {
+      // The old format's header is shorter than the new one: recognize it by its magic alone.
+      std::uint64_t first_word = 0;
+      if (read_exact(0, &first_word, sizeof first_word) && first_word == kOldSegmentMagic)
+        throw std::runtime_error(
+            "WAL segment " + path + " is in the old log format (QACWAL01), which this version cannot "
+            "read. Start the previous version once and let it take a snapshot so that the log is "
+            "covered (or remove the segment if its records are in the latest snapshot), then start "
+            "this version again.");
       char h[kHeaderBytes];
       if (!read_exact(0, h, sizeof h)) {
         torn = true;  // header not (completely) written
       } else {
         std::uint64_t magic, fp, first;
-        std::uint32_t crc;
+        std::uint32_t probe, crc;
         std::memcpy(&magic, h, 8);
         std::memcpy(&fp, h + 8, 8);
         std::memcpy(&first, h + 16, 8);
-        std::memcpy(&crc, h + 24, 4);
-        if (magic != kSegmentMagic || crc != crc32c(h, 24) || first != cur_first_seq_)
+        std::memcpy(&probe, h + 24, 4);
+        std::memcpy(&crc, h + 28, 4);
+        if (magic != kSegmentMagic || crc != crc32c(h, 28) || first != cur_first_seq_)
           throw std::runtime_error("WAL segment " + path + " has a damaged header");
+        if (probe != kByteOrderProbe)
+          throw std::runtime_error("WAL segment " + path + " was written by a machine with a different byte order; "
+                                   "the log format is not portable");
         if (fp != fingerprint_)
           throw std::runtime_error("WAL segment " + path +
                                    " was written with a different alphabet");

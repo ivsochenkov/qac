@@ -6,6 +6,7 @@ set(QAC_TEST_SOURCES
   test_index.cpp
   test_hot.cpp
   test_tail.cpp
+  test_infix.cpp
   test_text.cpp
   test_wal.cpp
   test_engine.cpp

@@ -185,6 +185,10 @@ json::object suggestion_json(const Suggestion& s, bool user) {
   if (user) o["last_used"] = s.last_used;
   if (s.score) o["score"] = *s.score;
   o["matched_words"] = s.matched_words;
+  o["matched_from"] = s.matched_from;
+  if (!s.completion.empty()) o["completion"] = s.completion;
+  if (s.infix) o["infix"] = true;
+  if (s.fuzzy) o["fuzzy"] = true;
   return o;
 }
 
@@ -245,6 +249,8 @@ ApiResponse Api::handle(const ApiRequest& req) const {
         CompleteRequest cr;
         cr.tail = cfg_.default_tail;
         cr.min_tail = cfg_.default_min_tail;
+        cr.infix = cfg_.default_infix;
+        cr.typo = cfg_.default_typo;
         std::string bad;
         const std::string* q = find_param(t, "q");
         if (!q) {
@@ -290,6 +296,26 @@ ApiResponse Api::handle(const ApiRequest& req) const {
         }
         if (const auto* c = find_param(t, "correct"))
           if (!parse_bool(*c, cr.correct)) bad = "\"correct\" must be 0, 1, true or false";
+        if (const auto* c = find_param(t, "infix"))
+          if (!parse_bool(*c, cr.infix)) bad = "\"infix\" must be 0, 1, true or false";
+        if (const auto* c = find_param(t, "typo"))
+          if (!parse_bool(*c, cr.typo)) bad = "\"typo\" must be 0, 1, true or false";
+        if (find_param(t, "tail_below") != nullptr) {
+          std::size_t below = 0;
+          number("tail_below", 1'000'000, below);
+          if (bad.empty() && below == 0)
+            bad = "\"tail_below\" must be at least 1";
+          else
+            cr.tail_below = below;
+        }
+        if (const auto* mg = find_param(t, "merge")) {
+          if (*mg == "specific" || mg->empty())
+            cr.merge = CompleteRequest::Merge::Specific;
+          else if (*mg == "score")
+            cr.merge = CompleteRequest::Merge::Score;
+          else
+            bad = "\"merge\" must be specific or score";
+        }
         if (!bad.empty()) {
           resp = error(400, "bad_request", bad);
         } else {
@@ -377,6 +403,14 @@ ApiResponse Api::handle(const ApiRequest& req) const {
                               {"cache_misses", s.cache_misses},
                               {"completes", s.completes},
                               {"hot_lookups", s.hot_lookups},
+                              {"exact_scans", s.exact_scans},
+                              {"tail_requests", s.tail_requests},
+                              {"tail_rescued", s.tail_rescued},
+                              {"infix_requests", s.infix_requests},
+                              {"fuzzy_requests", s.fuzzy_requests},
+                              {"no_result", s.no_result},
+                              {"infix_postings", s.index.infix_postings},
+                              {"infix_bytes", s.index.infix_bytes},
                               {"hot_prefixes", s.index.hot_prefixes},
                               {"hot_entries", s.index.hot_entries},
                               {"writes", s.writes},

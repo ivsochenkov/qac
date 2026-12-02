@@ -67,11 +67,6 @@ bool Alphabet::is_space(char32_t cp) noexcept {
          cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000;
 }
 
-bool Alphabet::is_separator(char32_t cp) const noexcept {
-  return is_space(cp) ||
-         std::binary_search(separators_.begin(), separators_.end(), cp);
-}
-
 Alphabet Alphabet::load(const std::string& path) {
   std::ifstream in(path, std::ios::binary);
   if (!in) throw std::runtime_error("cannot open alphabet file: " + path);
@@ -137,8 +132,8 @@ Alphabet Alphabet::from_string(std::string_view text, const std::string& origin)
         throw std::runtime_error(origin + ": character U+" +
                                  std::to_string(static_cast<unsigned>(cp)) +
                                  " is listed twice");
-      if (cp < a.low_.size())
-        a.low_[cp] = code;
+      if (cp < kTableSize)
+        a.cls_[cp] = code;
       else
         a.high_[cp] = code;
     }
@@ -152,6 +147,10 @@ Alphabet Alphabet::from_string(std::string_view text, const std::string& origin)
                                std::to_string(static_cast<unsigned>(s)) +
                                " is both a letter and a separator");
   a.separators_ = std::move(seps);
+  for (char32_t cp = 0; cp < kTableSize; ++cp)
+    if (is_space(cp)) a.cls_[cp] |= kSeparatorBit;
+  for (char32_t s : a.separators_)
+    if (s < kTableSize) a.cls_[s] |= kSeparatorBit;
 
   std::uint64_t h = kFnvOffset;
   for (const auto& [cp, code] : seen) {

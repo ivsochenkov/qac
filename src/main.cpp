@@ -195,6 +195,7 @@ int cmd_serve(const std::vector<std::string>& args) {
   HttpServerConfig hc;
   ApiConfig ac;
   std::string fsync = "interval", snapshot_mode = "fork";
+  bool no_infix = false, no_typo = false;
   unsigned snapshot_wal_mb = static_cast<unsigned>(ec.snapshot_wal_bytes >> 20);
   unsigned wal_segment_mb = static_cast<unsigned>(ec.wal_segment_bytes >> 20);
   unsigned port = hc.port;
@@ -231,6 +232,7 @@ int cmd_serve(const std::vector<std::string>& args) {
       ("cache-entries", po::value(&ec.cache_entries)->default_value(ec.cache_entries), "global result cache size (0: off)")
       ("cache-ttl-ms", po::value(&ec.cache_ttl_ms)->default_value(ec.cache_ttl_ms), "cache entry lifetime")
       ("max-visited", po::value(&ec.scan.max_visited)->default_value(ec.scan.max_visited), "global scan budget (queries visited)")
+      ("max-infix-visited", po::value(&ec.scan.max_infix_visited)->default_value(ec.scan.max_infix_visited), "posting-list entries one infix lookup may read (it reports `truncated` if that is not all)")
       ("max-user-visited", po::value(&ec.scan.max_user_visited)->default_value(ec.scan.max_user_visited), "user scan budget")
       ("max-candidates", po::value(&ec.scan.max_candidates)->default_value(ec.scan.max_candidates), "dictionary words tried for a partial last word")
       ("tail", po::value(&ac.default_tail)->default_value(ac.default_tail),
@@ -240,7 +242,13 @@ int cmd_serve(const std::vector<std::string>& args) {
       ("hot-prefix-letters", po::value(&ec.hot_prefix_letters)->default_value(ec.hot_prefix_letters),
        "precompute top lists for partial first words of up to N letters, 1-4 (0: off)")
       ("hot-prefix-top", po::value(&ec.hot_prefix_top)->default_value(ec.hot_prefix_top),
-       "largest n the hot-prefix table can answer (it keeps twice as many entries per prefix)");
+       "largest n the hot-prefix table can answer (it keeps twice as many entries per prefix)")
+      ("hot-head-words", po::value(&ec.hot_head_words)->default_value(ec.hot_head_words),
+       "also keep a list for each of the N first words that start the most queries (0: none)")
+      ("no-infix", po::bool_switch(&no_infix),
+       "do not build the inverted index: no matches inside queries, no memory spent on it")
+      ("no-typo", po::bool_switch(&no_typo),
+       "requests do not try one-letter-off matches of the word being typed unless they ask (typo=1)");
   desc.add(tune);
 
   bool help = false;
@@ -258,6 +266,9 @@ int cmd_serve(const std::vector<std::string>& args) {
   ec.wal_segment_bytes = static_cast<std::uint64_t>(std::max(1u, wal_segment_mb)) << 20;
   ac.max_n = ac.max_m = max_n;
   ac.allow_admin = !no_admin;
+  ec.infix = !no_infix;
+  ac.default_infix = !no_infix;
+  ac.default_typo = !no_typo;
   if (!no_demo) ac.demo_page = kQacDemoPage;
 
   // Signals are blocked before any thread exists so that every thread inherits the
@@ -298,7 +309,7 @@ int cmd_serve(const std::vector<std::string>& args) {
 
 // ---- offline tools -----------------------------------------------------------------------
 
-Engine open_offline(const Common& c, const Alphabet& alphabet) {
+Engine open_offline(const Common& c, const Alphabet& alphabet, bool infix = false) {
   EngineConfig ec;
   ec.data_dir = c.data_dir;
   ec.fsync = FsyncPolicy::Always;
@@ -306,6 +317,7 @@ Engine open_offline(const Common& c, const Alphabet& alphabet) {
   ec.snapshot_wal_bytes = 0;
   ec.cache_entries = 0;
   ec.hot_prefix_letters = 0;  // one lookup does not pay for building the table
+  ec.infix = infix;           // nor the inverted index, unless it was asked for
   return Engine(alphabet, ec);
 }
 
@@ -317,6 +329,9 @@ int cmd_complete(const std::vector<std::string>& args) {
   bool has_user = false, correct = false;
   std::string rank = "frequency";
   std::size_t tail = CompleteRequest{}.tail, min_tail = CompleteRequest{}.min_tail;
+  std::size_t tail_below = 0;
+  bool infix = false, no_typo = false;
+  std::string merge = "specific";
   po::options_description desc;
   desc.add(common_options(c, true));
   po::options_description own("Lookup options");
@@ -331,7 +346,14 @@ int cmd_complete(const std::vector<std::string>& args) {
       ("tail", po::value(&tail)->default_value(tail),
        "when the whole text finds too little, retry with only its last N words (0: never)")
       ("min-tail", po::value(&min_tail)->default_value(min_tail),
-       "the fewest words the tail may shrink to");
+       "the fewest words the tail may shrink to")
+      ("tail-below", po::value(&tail_below),
+       "run the fallbacks only while fewer than this many suggestions were found (default: as many as asked for)")
+      ("infix", po::bool_switch(&infix),
+       "also find queries that contain the words (builds the inverted index first, which a one-off lookup pays for)")
+      ("no-typo", po::bool_switch(&no_typo), "do not try one-letter-off matches of the word being typed")
+      ("merge", po::value(&merge)->default_value(merge),
+       "how the lookups are put together: specific | score");
   desc.add(own);
   bool help = false;
   const auto vm = parse("complete", args, desc, help);
@@ -340,7 +362,7 @@ int cmd_complete(const std::vector<std::string>& args) {
   if (vm.count("user")) user = vm["user"].as<std::uint32_t>(), has_user = true;
 
   const Alphabet alphabet = load_alphabet(c);
-  Engine engine = open_offline(c, alphabet);
+  Engine engine = open_offline(c, alphabet, infix);
   if (auto fixer = load_fixer(c)) engine.set_spell_fixer(std::move(fixer));
   CompleteRequest req;
   req.query = query;
@@ -349,6 +371,11 @@ int cmd_complete(const std::vector<std::string>& args) {
   req.correct = correct;
   req.tail = tail;
   req.min_tail = min_tail;
+  if (vm.count("tail-below")) req.tail_below = std::max<std::size_t>(1, tail_below);
+  req.infix = infix;
+  req.typo = !no_typo;
+  if (merge == "score") req.merge = CompleteRequest::Merge::Score;
+  else if (merge != "specific") throw UsageError("--merge must be specific or score");
   if (rank == "avg_word_freq") req.rank = Index::GlobalRank::AverageWordFrequency;
   else if (rank != "frequency") throw UsageError("--rank must be frequency or avg_word_freq");
   if (has_user) req.user = user;
@@ -360,6 +387,8 @@ int cmd_complete(const std::vector<std::string>& args) {
     for (const auto& s : v) {
       std::cout << "  " << std::setw(10) << s.freq << "  #" << s.id << "  " << s.text;
       if (s.matched_words != 0) std::cout << "   [last " << s.matched_words << " words]";
+      if (s.infix) std::cout << "   [inside the query: " << s.completion << "]";
+      if (s.fuzzy) std::cout << "   [one letter off]";
       if (s.score) std::cout << "   (avg word freq " << std::fixed << std::setprecision(1) << *s.score << ")";
       std::cout << "\n";
     }

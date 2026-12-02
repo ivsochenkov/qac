@@ -4,11 +4,16 @@
 // last snapshot is loaded and the log is replayed on top of it.
 //
 // Layout: a directory of segments `wal-<first seq, 20 digits>.log`.
-//   segment header: [magic u64][alphabet fingerprint u64][first seq u64][crc32c u32]
+//   segment header: [magic u64][alphabet fingerprint u64][first seq u64][byte order probe u32][crc32c u32]
 //   record:         [payload length u32][crc32c of payload u32][payload]
-//   payload:        [seq u64][op u8][op specific fields]
-// Records hold alphabet-encoded words, so a log is only valid for the alphabet
-// whose fingerprint is in its header.
+//   payload:        a cereal binary archive of (seq u64, message) where the message is a
+//                   std::variant of the structs of namespace qac::wal below
+// The archive is cereal's BinaryOutputArchive: raw native-endian bytes, deliberately not
+// portable (the header's byte order probe makes a log from a machine of the other byte order
+// fail with a clear message instead of replaying garbage). Records hold alphabet-encoded
+// words, so a log is only valid for the alphabet whose fingerprint is in its header.
+//
+// Format history: QACWAL01 (hand-written byte layout) is no longer read; see WalReader.
 #pragma once
 
 #include <cstdint>
@@ -16,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "qac/common.hpp"
@@ -23,24 +29,43 @@
 
 namespace qac {
 
-enum class WalOp : std::uint8_t {
-  AddGlobal = 1,
-  AddUser = 2,
-  RemoveGlobal = 3,
-  RemoveUser = 4,
+// What a log record can say: one struct per kind of write, with the fields of that kind only.
+namespace wal {
+
+struct AddGlobal {
+  std::uint32_t count = 0;
+  std::vector<std::string> words;  // alphabet-encoded
 };
 
-struct WalRecord {
-  std::uint64_t seq = 0;
-  WalOp op = WalOp::AddGlobal;
+struct AddUser {
   std::uint32_t user = 0;
   std::uint32_t count = 0;
   std::uint32_t timestamp = 0;
   bool also_global = false;
-  QueryId id = kNoQuery;
   std::vector<std::string> words;  // alphabet-encoded
 };
 
+struct RemoveGlobal {
+  QueryId id = kNoQuery;
+};
+
+struct RemoveUser {
+  std::uint32_t user = 0;
+  QueryId id = kNoQuery;
+};
+
+// The order of the alternatives is part of the file format (cereal writes the index).
+using Message = std::variant<AddGlobal, AddUser, RemoveGlobal, RemoveUser>;
+
+}  // namespace wal
+
+struct WalRecord {
+  std::uint64_t seq = 0;
+  wal::Message message;
+};
+
+// Serializes a record into `out` (replacing its contents) / reads one back. decode returns
+// false for anything that is not exactly one well-formed record.
 void encode_wal_payload(const WalRecord& rec, std::string& out);
 bool decode_wal_payload(std::string_view payload, WalRecord& rec);
 
@@ -64,7 +89,7 @@ class WalWriter {
   // existing file of that name is empty by construction and is replaced.
   void open_segment(std::uint64_t first_seq);
 
-  // Appends one record with a single write(2). With FsyncPolicy::Always it is
+  // Appends one record (serialized with cereal) with a single write(2). With FsyncPolicy::Always it is
   // durable on return. Throws std::runtime_error on I/O errors.
   void append(const WalRecord& rec);
 
@@ -96,7 +121,9 @@ class WalReader {
  public:
   // Records with seq <= after_seq are skipped. The first delivered record must be
   // after_seq + 1 and every following one must be consecutive, otherwise
-  // read_more() throws (a gap means a segment is missing).
+  // read_more() throws (a gap means a segment is missing). A segment in the old QACWAL01
+  // format, or one written on a machine of the other byte order, makes it throw with a message
+  // that says so.
   WalReader(std::string dir, std::uint64_t alphabet_fingerprint, std::uint64_t after_seq);
 
   struct Result {

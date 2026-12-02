@@ -1,3 +1,92 @@
+# Changes (3): zero-copy tokenizer, faster training, WAL rewrite, robin_map, inverted index, and the rest of the proposals
+
+Built against the JamSpell fork at `edd24bb`. That revision fixes the array-hash include path, so
+the workaround in `cmake/jamspell` and `docs/jamspell-fork-array-hash-include.patch` (change 2
+below) are gone.
+
+## What changed
+
+* **Zero-copy tokenizer** (`include/qac/text.hpp`, `src/text.cpp`). The token type given to
+  Boost.Tokenizer is a view into the decoded text, as in the fork's `TTokenizer`; a reusable
+  `ParsedText` holds the decoded text, one arena of encoded words and the token records, so
+  steady-state parsing allocates nothing. `TextProcessor::parse_query / parse_prefix /
+  parse_typed(text, ParsedText&)` are the hot-path API (the `vector<std::string>` overloads
+  remain, built on it, for code that is not on a hot path). `Alphabet` classifies a character
+  with one table read (a 64K table of letter code + separator bit) instead of a branch chain and a
+  binary search. `ParsedText::starts` gives the code-point offset of every token in the original
+  input (used for `matched_from`).
+* **Training.** Per 1M lines: ~3.2 s and 1.5M heap allocations (was 3.6-3.9 s, 5.1M): the loop
+  reuses one `ParsedText`, `Index::add_global/add_user` reuse scratch vectors and descend the
+  trie once per query (insert instead of find + insert), and CRC32C uses the SSE4.2 instruction
+  where available (runtime-detected, same polynomial, tested against the bitwise definition).
+  What the profile showed and what was not worth doing is in `docs/PROPOSALS.md`.
+* **WAL rewrite** (`include/qac/wal.hpp`, `src/wal.cpp`). One struct per message
+  (`wal::AddGlobal`, `AddUser`, `RemoveGlobal`, `RemoveUser`) in a `std::variant`; a record is
+  `WalRecord{seq, message}` and its payload a cereal `BinaryOutputArchive` (native-endian, not
+  portable, words written with one-byte lengths). Segment format `QACWAL02`: the header gains a
+  byte-order probe. Old `QACWAL01` logs are **rejected with a message that says what to do**
+  (clean break, as decided).
+* **`tsl::robin_map`** (from JamSpell's `third_party/robin-map`) holds the hot-prefix table
+  instead of `std::unordered_map` (CMake target `qac_robin_map`).
+* **Inverted index** (`Index::enable_infix_index`, `Index::top_infix`): a positional posting list
+  per word (5 bytes per occurrence) and a frequency per query. Queries that *contain* the typed
+  words after their first word are found, `infix=1` by default. About 22 bytes per query; derived
+  data, built at start-up and by `optimize`. See the README.
+* **The other proposals** (`docs/PROPOSALS.md` has the status of each): `tail_below`;
+  exact scan of small subtrees after complete words (`ScanLimits::exact_scan`); hot lists of the
+  first words (`--hot-head-words`) and answering `rank=avg_word_freq` from the hot lists; typo
+  rescue (`Index::fuzzy_candidates`, `typo=1`); `matched_from` and `completion` on every
+  suggestion; counters in `/v1/stats`; `merge=score`.
+* **Interfaces.** `GET /v1/complete` takes `tail_below`, `infix`, `typo`, `merge`; suggestions
+  have `matched_from` (always), `completion`, `infix`, `fuzzy` (when set). `qac serve` takes
+  `--no-infix`, `--no-typo`, `--hot-head-words`; `qac complete` takes `--tail-below`, `--infix`,
+  `--no-typo`, `--merge`. The demo page applies a suggestion with `matched_from` / `completion`
+  and has controls for the new parameters. `qac_bench` has `--inside`, `--no-infix`, `--no-typo`,
+  `--score`, `--hot-head-words`, `--exact-scan`.
+
+## Things that behave differently from change 2
+
+1. **Defaults.** Matches inside queries and the typo rescue are on: requests can return
+   suggestions they did not before. `qac serve --no-infix --no-typo` (and `infix=0&typo=0` per
+   request) give the earlier behaviour. `--no-infix` also builds no inverted index.
+2. **The WAL format changed**, old logs are refused (see above). To upgrade: start the previous
+   version, let it take a snapshot (`POST /v1/snapshot`, or stop it with `SIGTERM`), then start
+   this one. Snapshots are unchanged.
+3. **Some lookups are now exact that were approximate**: a partial word after complete words whose
+   subtree is up to 2048 queries is scanned whole, so the answer can include queries the 64-word
+   dictionary path would have missed (`exact_scans` counts them).
+4. **`rank=avg_word_freq`** for a first word of 1-2 letters is answered from the hot lists:
+   approximate (and `truncated`) unless a list holds the whole set.
+5. **Memory and start-up.** The inverted index costs about 22 bytes per query and ~0.1 s per
+   million queries at start-up; the head lists about 1.6 KiB each, 1000 of them.
+6. **Code.** `WalRecord` has `seq` and `message` instead of an op and optional fields;
+   `Engine::write_record` takes a `wal::Message`; `Index::ScanStats` has `exact`;
+   `Index::Hit` has `from`; `Index::HotPrefixConfig` has `head_words`.
+7. Clang was not tried (see the README).
+
+## Tested
+
+* 284 tests (it was 251). New: `tests/test_infix.cpp` (the inverted index against a model after
+  long random write sequences, fuzzy candidates against a brute-force oracle, hot heads and
+  average-rank lists, and the engine features), tokenizer tests against a word-by-word reference
+  on random text, the alphabet table against its definition for every code point below U+20000,
+  CRC32C against the bitwise definition, WAL format tests (old format, other byte order), and API
+  tests. Mutation checks: breaking the phrase verification, the frequency bookkeeping of removals,
+  and the maintenance of the head lists is each caught by a test.
+* AddressSanitizer + UBSan + LeakSanitizer and ThreadSanitizer: clean on the 283 tests that existed when
+  they were run, and on the 284th (the concurrent engine test, with every feature on) run on its own.
+* End to end with the real binary: infix, tail, `matched_from` and typo rescue over HTTP; `kill -9` and
+  recovery from the new WAL; the refusal of an old-format log (exit code 1 with the message).
+* Benchmarks and what the profile showed: README and `docs/PROPOSALS.md`.
+
+## Files (this change)
+
+Changed: `CMakeLists.txt`, `README.md`, `bench/bench.cpp`, `cmake/jamspell/CMakeLists.txt`, `docs/PROPOSALS.md`, `include/qac/alphabet.hpp`, `include/qac/api.hpp`, `include/qac/engine.hpp`, `include/qac/index.hpp`, `include/qac/text.hpp`, `include/qac/wal.hpp`, `src/alphabet.cpp`, `src/api.cpp`, `src/crc32c.cpp`, `src/engine.cpp`, `src/index.cpp`, `src/main.cpp`, `src/text.cpp`, `src/train.cpp`, `src/wal.cpp`, `tests/CMakeLists.txt`, `tests/test_api.cpp`, `tests/test_engine.cpp`, `tests/test_hot.cpp`, `tests/test_index.cpp`, `tests/test_tail.cpp`, `tests/test_text.cpp`, `tests/test_wal.cpp`, `web/index.html` and this file.
+Added: `tests/test_infix.cpp`.
+Removed (delete them; a zip cannot carry that): `docs/jamspell-fork-array-hash-include.patch`.
+
+---
+
 # Changes (2): JamSpell master, always built, third-party code from JamSpell
 
 ## What changed
@@ -30,9 +119,9 @@
 * **The fork's build bug.** JamSpell `master` does not build from a fresh checkout: its
   `jamspell/CMakeLists.txt` adds `third_party/hat-trie/third_party/include` for array-hash, which
   does not exist (`tsl/array_map.h: No such file or directory`). `cmake/jamspell/CMakeLists.txt`
-  works around it, so qac builds with the fork untouched. The fix for the fork is
-  `docs/jamspell-fork-array-hash-include.patch` (`git apply` it in the fork; once it is in, the
-  workaround only lists the same directory twice).
+  works around it, so qac builds with the fork untouched. The fix for the fork was
+  `docs/jamspell-fork-array-hash-include.patch`. *Superseded:* the fork's `edd24bb` contains the fix,
+  and change 3 removed the workaround and the patch.
 * **Test model training needs 250 MB instead of 4 GB.** The fork reserves memory for 100 million
   n-grams and a 5 million word dictionary however small the text is. The test build now sets the
   fork's own `SPLL_MAX_GRAMS_SIZE` / `SPLL_MAX_DICT_SIZE` (4 M / 200 k; the test text has 155 k

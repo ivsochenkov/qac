@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include <algorithm>
 #include <map>
 #include <random>
@@ -659,7 +661,10 @@ TEST(IndexOracle, GlobalTopNEqualsFullSort) {
       model.add(words, count);
     }
 
-    const Index::ScanLimits lim;  // defaults: budgets far above this data size
+    // Budgets far above this data size. The exact subtree scan is off: this test models the
+    // dictionary path, which only looks at the most frequent max_candidates words.
+    Index::ScanLimits lim;
+    lim.exact_scan = 0;
     struct Typed { std::vector<std::string> prefix; std::string partial; };
     const std::vector<Typed> cases = {
         {{}, "wa"}, {{}, "wa1"}, {{}, "wa12"}, {{"wa3"}, ""}, {{"wa3"}, "wa"}, {{"wa0"}, "wa1"},
@@ -679,6 +684,60 @@ TEST(IndexOracle, GlobalTopNEqualsFullSort) {
           std::vector<QueryId> got;
           for (const auto& h : idx.top_global(ids, t.partial, n, lim, st, rank)) got.push_back(h.id);
           EXPECT_EQ(got, oracle_global(model, t.prefix, t.partial, n, rank, lim.max_candidates))
+              << "seed " << seed << " partial '" << t.partial << "' prefix " << t.prefix.size() << " words, n=" << n
+              << (rank == Rank::Frequency ? " frequency" : " avg_word_freq");
+        }
+    }
+  }
+}
+
+// After complete words the answer is exact when the subtree is small: no limit on the candidate words.
+TEST(IndexOracle, GlobalAfterCompleteWordsIsExactForSmallSubtrees) {
+  for (unsigned seed = 1; seed <= 6; ++seed) {
+    std::mt19937 rng(seed);
+    Index idx;
+    Model model;
+    // 150 words that all start with "wa" (more than the 64 dictionary candidates), counts small so
+    // that ties are frequent.
+    std::vector<std::string> vocab;
+    for (int i = 0; i < 150; ++i) vocab.push_back("wa" + std::to_string(i));
+    vocab.push_back("zz");
+    std::set<std::string> seen;
+    for (int i = 0; i < 700; ++i) {
+      std::vector<std::string> words;
+      const int len = 1 + static_cast<int>(rng() % 3);
+      for (int k = 0; k < len; ++k)
+        words.push_back(vocab[(rng() % 3 == 0) ? rng() % 12 : rng() % vocab.size()]);  // skewed: a few hot words
+      std::string key;
+      for (const auto& w : words) key += w + " ";
+      if (!seen.insert(key).second) continue;  // distinct texts only: model id == index id
+      const std::uint32_t count = 1 + static_cast<std::uint32_t>(rng() % 20);
+      std::vector<std::string_view> v(words.begin(), words.end());
+      idx.add_global(v, count);
+      model.add(words, count);
+    }
+
+    const Index::ScanLimits lim;  // defaults: budgets far above this data size, exact_scan 2048
+    struct Typed { std::vector<std::string> prefix; std::string partial; };
+    const std::vector<Typed> cases = {
+        {{"wa3"}, "wa"}, {{"wa0"}, "wa1"}, {{"wa7"}, "z"}, {{"wa5", "wa2"}, "w"}, {{"wa3"}, "wa12"}};
+    for (const auto& t : cases) {
+      std::vector<WordId> ids;
+      bool known = true;
+      for (const auto& w : t.prefix) {
+        const auto id = idx.find_word(w);
+        if (!id) { known = false; break; }
+        ids.push_back(*id);
+      }
+      if (!known) continue;
+      for (Rank rank : {Rank::Frequency, Rank::AverageWordFrequency})
+        for (std::size_t n : {1u, 2u, 3u, 10u, 37u, 5000u}) {
+          Index::ScanStats st;
+          std::vector<QueryId> got;
+          for (const auto& h : idx.top_global(ids, t.partial, n, lim, st, rank)) got.push_back(h.id);
+          if (!got.empty()) EXPECT_TRUE(st.exact) << "the subtree is small: it must have been scanned whole";
+          EXPECT_FALSE(st.truncated);
+          EXPECT_EQ(got, oracle_global(model, t.prefix, t.partial, n, rank, std::numeric_limits<std::size_t>::max()))
               << "seed " << seed << " partial '" << t.partial << "' prefix " << t.prefix.size() << " words, n=" << n
               << (rank == Rank::Frequency ? " frequency" : " avg_word_freq");
         }

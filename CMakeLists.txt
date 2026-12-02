@@ -68,6 +68,9 @@ target_include_directories(qac_hat_trie SYSTEM INTERFACE
 add_library(qac_cereal INTERFACE)
 target_include_directories(qac_cereal SYSTEM INTERFACE ${QAC_CEREAL_ROOT}/include)
 
+add_library(qac_robin_map INTERFACE)
+target_include_directories(qac_robin_map SYSTEM INTERFACE ${QAC_ROBIN_MAP_ROOT}/include)
+
 # ---------------------------------------------------------------------------
 # Core library: alphabet, tokenizer, index, WAL, snapshots, engine
 # ---------------------------------------------------------------------------
@@ -89,7 +92,7 @@ target_include_directories(qac_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_options(qac_core PRIVATE ${QAC_DEFAULT_WARNINGS})
 target_link_libraries(qac_core
-  PUBLIC qac_hat_trie qac_cereal Boost::boost Threads::Threads)
+  PUBLIC qac_hat_trie qac_robin_map qac_cereal Boost::boost Threads::Threads)
 
 # ---------------------------------------------------------------------------
 # REST API (transport independent)

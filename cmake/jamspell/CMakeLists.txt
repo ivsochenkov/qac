@@ -25,14 +25,6 @@ include_directories(${QAC_JAMSPELL_ROOT})
 add_subdirectory(${QAC_JAMSPELL_ROOT}/contrib contrib EXCLUDE_FROM_ALL)
 add_subdirectory(${QAC_JAMSPELL_ROOT}/jamspell jamspell EXCLUDE_FROM_ALL)
 
-# Workaround for the fork's jamspell/CMakeLists.txt (master 90b9483 and probably older): for
-# hat-trie's array-hash it adds third_party/hat-trie/third_party/include, which does not
-# exist; array-hash is the submodule third_party/hat-trie/third_party/array-hash. Without
-# this, spell_corrector.cpp fails with "tsl/array_map.h: No such file or directory".
-# Harmless once the fork is fixed (the same directory is simply listed twice). The fix for the
-# fork is in docs/jamspell-fork-array-hash-include.patch.
-target_include_directories(sivspell_lib PUBLIC "${QAC_ARRAY_HASH_ROOT}/include")
-
 add_library(qac_jamspell INTERFACE)
 add_library(qac::jamspell ALIAS qac_jamspell)
 target_include_directories(qac_jamspell SYSTEM INTERFACE ${QAC_JAMSPELL_ROOT})

@@ -25,6 +25,8 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+
+#include <tsl/robin_map.h>
 #include <vector>
 
 #include <tsl/htrie_map.h>
@@ -99,6 +101,8 @@ class Index {
     // their number. The mean is word_sum / words; ordering uses the exact fraction.
     std::uint64_t word_sum = 0;
     std::uint32_t words = 0;
+    // Infix hits (top_infix) only: the index of the word of the query where the match starts.
+    std::uint32_t from = 0;
     double average() const { return words ? static_cast<double>(word_sum) / words : 0.0; }
   };
 
@@ -107,6 +111,15 @@ class Index {
     std::size_t max_user_visited = 200'000;  // trie entries examined per user search
     std::size_t max_candidates = 64;         // words considered for a partially typed word
     std::size_t max_dict_visited = 200'000;  // dictionary entries examined to find them
+    // A partial word after complete words is resolved through the dictionary, which is
+    // approximate (see max_candidates). If the complete words start at most this many stored
+    // queries, they are scanned whole instead, and the answer is exact. 0 = never.
+    std::size_t exact_scan = 1024;
+    std::size_t max_typo_probes = 2000;      // dictionary probes of one fuzzy_candidates() call
+    // The posting list of a frequent word is long and its matches cannot be told apart without
+    // reading it (the best by frequency may be anywhere): an infix lookup reads at most this many
+    // entries (and no more than max_visited), and says so (`truncated`) when that was not all.
+    std::size_t max_infix_visited = 100'000;
   };
 
   struct ScanStats {
@@ -117,6 +130,7 @@ class Index {
     std::size_t scanned = 0;
     bool truncated = false;  // a budget ran out: results may be approximate
     bool hot = false;        // answered from the hot-prefix table (exact, nothing scanned)
+    bool exact = false;      // a small subtree was scanned whole: exact, however many words match the typed one
   };
 
   // Precomputed top-K lists for the partial first words that cost the most to scan: one
@@ -124,6 +138,10 @@ class Index {
   struct HotPrefixConfig {
     unsigned letters = 0;    // longest partial first word served from the table; 0 = off (max 4)
     std::size_t top = 100;   // largest n the table can answer; bigger requests are scanned
+    // The first words of the most queries also get a list (all queries starting with that word),
+    // for a lookup of exactly that complete word and nothing typed after it ("weather "). The
+    // words are chosen when the table is built. 0 = no such lists.
+    std::size_t head_words = 0;
   };
 
   struct AddOutcome {
@@ -143,6 +161,8 @@ class Index {
     std::uint64_t arena_bytes = 0;      // word + query tables
     std::uint64_t hot_prefixes = 0;     // prefixes with a precomputed list
     std::uint64_t hot_entries = 0;      // queries held in those lists
+    std::uint64_t infix_postings = 0;   // entries of the positional inverted index
+    std::uint64_t infix_bytes = 0;      // memory of the inverted index (postings + query frequencies)
   };
 
   Index();
@@ -175,6 +195,35 @@ class Index {
                             std::string_view partial, std::size_t n, const ScanLimits& limits,
                             ScanStats& stats) const;
 
+  // Like top_global, but the words that may follow `prefix` are given (ids from the dictionary)
+  // instead of being looked up from a partial word.
+  std::vector<Hit> top_global_words(const std::vector<WordId>& prefix, const std::vector<WordId>& words,
+                                    std::size_t n, const ScanLimits& limits, ScanStats& stats,
+                                    GlobalRank rank = GlobalRank::Frequency) const;
+
+  // ---- positional inverted index: queries that CONTAIN words, not only start with them ----
+  // enable_infix_index(true) builds, with one pass over the queries, for every word the list of
+  // (query, position) where it occurs, and from then on keeps it current inside the writes
+  // (queries are only ever added to it; one that has left the pool is skipped by its frequency).
+  // It is derived data, not saved; whoever loads an index calls this again.
+  void enable_infix_index(bool on);
+  bool infix_enabled() const noexcept { return infix_; }
+
+  // Live global queries that contain the words of `phrase` one after the other somewhere after
+  // their first word, and, if `partial` is not empty, a word that starts with it right behind
+  // them. (A match at the very start of a query is what top_global finds.) The rarest word of the
+  // phrase drives the scan, so the cost is that of its posting list, bounded by
+  // limits.max_visited. Hit::from tells where the match starts.
+  std::vector<Hit> top_infix(const std::vector<WordId>& phrase, std::string_view partial, std::size_t n,
+                             const ScanLimits& limits, ScanStats& stats,
+                             GlobalRank rank = GlobalRank::Frequency) const;
+
+  // Dictionary words that start with a form of `partial` with one letter deleted, transposed,
+  // replaced or added (letters: how many letter codes the alphabet has), the most frequent first,
+  // at most limits.max_candidates of them. Nothing for words under three letters.
+  std::vector<WordId> fuzzy_candidates(std::string_view partial, unsigned letters,
+                                       const ScanLimits& limits, ScanStats& stats) const;
+
   // ---- hot prefixes ----
   // Builds (or rebuilds) the hot-prefix table with one pass over the query trie, and from
   // then on keeps it up to date inside add_global / add_user(also_global) / remove_global,
@@ -202,7 +251,6 @@ class Index {
   static constexpr std::uint64_t kDead = ~std::uint64_t{0};
 
   WordId intern_word(std::string_view encoded);
-  std::vector<WordId> intern_all(const std::vector<std::string_view>& words);
   QueryId new_query(const std::vector<WordId>& ids);
   void bump_global(QueryVal& q, const std::vector<WordId>& ids, std::uint32_t count);
   void weight_add(const std::uint32_t* w, std::size_t n, std::uint64_t amount);
@@ -212,6 +260,27 @@ class Index {
   std::optional<std::uint32_t> find_user_slot(std::uint32_t user) const;
   std::vector<WordId> candidate_words(std::string_view partial, const ScanLimits& limits,
                                       ScanStats& st) const;
+
+  std::vector<Hit> top_global_impl(const std::vector<WordId>& prefix, std::string_view partial,
+                                   const std::vector<WordId>* fixed_words, std::size_t n,
+                                   const ScanLimits& limits, ScanStats& stats, GlobalRank rank) const;
+  Hit average_hit(QueryId id, std::uint32_t freq) const;
+  void intern_all(const std::vector<std::string_view>& words, std::vector<WordId>& ids);
+
+  // ---- positional inverted index ----
+#if defined(__GNUC__) || defined(__clang__)
+#define QAC_PACKED __attribute__((packed))
+#else
+#define QAC_PACKED
+#endif
+  struct Posting {
+    std::uint32_t query;
+    std::uint8_t pos;  // position of the word in the query (queries have far fewer than 255 words)
+  } QAC_PACKED;
+#undef QAC_PACKED
+  bool infix_ = false;
+  std::vector<std::vector<Posting>> postings_;  // by word id; ascending by query id
+  std::vector<std::uint32_t> qfreq_;            // by query id: its global frequency
 
   // ---- hot-prefix table ----
   // For every prefix P of 1..letters letters, a list of live global queries whose FIRST word
@@ -232,7 +301,11 @@ class Index {
   static std::uint64_t hot_key(const char* p, std::size_t len) noexcept;
   void hot_upsert(WordId first_word, QueryId id, std::uint32_t freq);
   void hot_erase(WordId first_word, QueryId id);
-  bool hot_lookup(std::string_view partial, std::size_t n, std::vector<Hit>& out) const;
+  static std::uint64_t head_key(WordId w) noexcept { return (std::uint64_t{8} << 32) | w; }
+  // Answers from a hot list (nullptr: the empty set). False: the list cannot answer this
+  // request (it has lost members), the caller scans instead.
+  bool hot_answer(const HotList* list, std::size_t n, GlobalRank rank, std::vector<Hit>& out,
+                  ScanStats& stats) const;
 
   WordTrie words_;
   std::string word_arena_;                  // [len:u8][bytes] per word
@@ -249,7 +322,17 @@ class Index {
   std::unordered_map<std::uint32_t, std::uint32_t> user_slots_;
 
   HotPrefixConfig hot_cfg_;
-  std::unordered_map<std::uint64_t, HotList> hot_;
+  struct HotKeyHash {  // the keys are small structured numbers: mix them
+    std::size_t operator()(std::uint64_t k) const noexcept {
+      k ^= k >> 33;
+      k *= 0xFF51AFD7ED558CCDull;
+      k ^= k >> 33;
+      return static_cast<std::size_t>(k);
+    }
+  };
+  tsl::robin_map<std::uint64_t, HotList, HotKeyHash> hot_;
+  std::vector<WordId> ids_scratch_;  // add_global / add_user: no allocation per call
+  std::vector<std::uint32_t> ukey_scratch_;
 
   std::uint64_t global_queries_ = 0;
   std::uint64_t user_entries_ = 0;

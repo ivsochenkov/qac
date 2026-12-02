@@ -319,16 +319,27 @@ TEST_F(ApiFixture, TailFallbackIsOnByDefaultAndReportsMatchedWords) {
   EXPECT_EQ(v.at("global").as_array()[1].at("matched_words").as_int64(), 2);
   EXPECT_FALSE(v.as_object().contains("input_truncated"));
 
+  // where each match starts in the input: "red" is at 33, "foxes" at 37
+  EXPECT_EQ(v.at("global").as_array()[0].at("matched_from").as_int64(), 33);
+  EXPECT_EQ(v.at("global").as_array()[1].at("matched_from").as_int64(), 37);
+
   EXPECT_TRUE(texts(parse(call("GET", q + "&tail=0")), "global").empty());
-  EXPECT_EQ(texts(parse(call("GET", q + "&tail=2")), "global"), (std::vector<std::string>{"foxes juggernaut"}));
+  // two words: "foxes juggernaut" starts with them, "red foxes jump ..." has them inside
+  v = parse(call("GET", q + "&tail=2"));
+  EXPECT_EQ(texts(v, "global"), (std::vector<std::string>{"foxes juggernaut", "red foxes jump across the trees"}));
+  EXPECT_FALSE(v.at("global").as_array()[0].as_object().contains("infix"));
+  EXPECT_TRUE(v.at("global").as_array()[1].at("infix").as_bool());
+  EXPECT_EQ(v.at("global").as_array()[1].at("completion").as_string(), "foxes jump across the trees");
+  EXPECT_EQ(texts(parse(call("GET", q + "&tail=2&infix=0")), "global"), (std::vector<std::string>{"foxes juggernaut"}));
   EXPECT_EQ(texts(parse(call("GET", q + "&tail=3&min_tail=3")), "global"),
             (std::vector<std::string>{"red foxes jump across the trees"}));
   EXPECT_EQ(call("GET", q + "&tail=1").status, 200);  // the default floor yields to a short tail
 
   // an ordinary lookup reports the whole input
-  v = parse(call("GET", "/v1/complete?q=foxes+ju"));
+  v = parse(call("GET", "/v1/complete?q=foxes+ju&infix=0"));
   EXPECT_EQ(texts(v, "global"), (std::vector<std::string>{"foxes juggernaut"}));
   EXPECT_EQ(v.at("global").as_array()[0].at("matched_words").as_int64(), 2);
+  EXPECT_EQ(v.at("global").as_array()[0].at("matched_from").as_int64(), 0);
 }
 
 TEST_F(ApiFixture, RejectsBadTailParameters) {
@@ -376,4 +387,88 @@ TEST_F(ApiFixture, StatsReportTheHotPrefixTable) {
   EXPECT_GE(s.at("hot_lookups").as_int64(), 1);
   EXPECT_GE(s.at("hot_prefixes").as_int64(), 2);
   EXPECT_GE(s.at("hot_entries").as_int64(), 4);
+}
+
+// ================================================================== infix, fuzzy, merge over HTTP
+
+TEST_F(ApiFixture, InfixMatchesCarryACompletionAndFuzzyMatchesAreFlagged) {
+  add("the quick foxes jump", 3);
+  add("foxes juggernaut", 2);
+  add("red foxes jump high", 5);
+
+  auto v = parse(call("GET", "/v1/complete?q=foxes+ju"));
+  EXPECT_EQ(texts(v, "global"),
+            (std::vector<std::string>{"foxes juggernaut", "red foxes jump high", "the quick foxes jump"}));
+  const auto& g = v.at("global").as_array();
+  EXPECT_FALSE(g[0].as_object().contains("infix"));
+  EXPECT_FALSE(g[0].as_object().contains("completion"));  // a start-of-query match: apply `text`
+  EXPECT_TRUE(g[1].at("infix").as_bool());
+  EXPECT_EQ(g[1].at("completion").as_string(), "foxes jump high");  // apply this from matched_from on
+  EXPECT_EQ(g[1].at("matched_from").as_int64(), 0);
+
+  EXPECT_EQ(texts(parse(call("GET", "/v1/complete?q=foxes+ju&infix=0")), "global"),
+            (std::vector<std::string>{"foxes juggernaut"}));
+
+  // one letter missing in the word being typed: found, and flagged
+  v = parse(call("GET", "/v1/complete?q=foxes+jugernaut"));
+  EXPECT_EQ(texts(v, "global"), (std::vector<std::string>{"foxes juggernaut"}));
+  EXPECT_TRUE(v.at("global").as_array()[0].at("fuzzy").as_bool());
+  EXPECT_TRUE(texts(parse(call("GET", "/v1/complete?q=foxes+jugernaut&typo=0")), "global").empty());
+}
+
+TEST_F(ApiFixture, TailBelowAndMergeParameters) {
+  add("big red foxes jump high", 1);
+  add("red foxes jump", 10);
+  add("foxes juggle", 20);
+  const std::string q = "/v1/complete?q=big+red+foxes+ju&typo=0&infix=0";
+  EXPECT_EQ(texts(parse(call("GET", q)), "global").size(), 3u);
+  EXPECT_EQ(texts(parse(call("GET", q + "&tail_below=1")), "global"),
+            (std::vector<std::string>{"big red foxes jump high"}));
+  // by score the very frequent two-word match comes first
+  EXPECT_EQ(texts(parse(call("GET", q + "&merge=score")), "global").front(), "foxes juggle");
+  EXPECT_EQ(texts(parse(call("GET", q + "&merge=specific")), "global").front(), "big red foxes jump high");
+}
+
+TEST_F(ApiFixture, RejectsBadInfixTypoTailBelowAndMergeParameters) {
+  for (const char* t : {"/v1/complete?q=a&infix=maybe", "/v1/complete?q=a&typo=2", "/v1/complete?q=a&tail_below=0",
+                        "/v1/complete?q=a&tail_below=x", "/v1/complete?q=a&tail_below=-1", "/v1/complete?q=a&merge=best"}) {
+    const auto r = call("GET", t);
+    EXPECT_EQ(r.status, 400) << t << " -> " << r.body;
+    EXPECT_EQ(parse(r).at("error").as_string(), "bad_request");
+  }
+  for (const char* t : {"/v1/complete?q=a&infix=0", "/v1/complete?q=a&typo=false", "/v1/complete?q=a&tail_below=1",
+                        "/v1/complete?q=a&merge=score"})
+    EXPECT_EQ(call("GET", t).status, 200) << t;
+}
+
+TEST_F(ApiFixture, ServerWideDefaultsForInfixAndTypoCanBeSwitchedOff) {
+  add("red foxes jump", 5);
+  add("foxes juggernaut", 2);
+  ApiConfig ac;
+  ac.default_infix = false;
+  ac.default_typo = false;
+  Api off(*engine, ac);
+  const std::string inside = "/v1/complete?q=foxes+ju";
+  EXPECT_EQ(texts(parse(off.handle({"GET", inside, ""})), "global"), (std::vector<std::string>{"foxes juggernaut"}));
+  EXPECT_EQ(texts(parse(off.handle({"GET", inside + "&infix=1", ""})), "global").size(), 2u);  // a request can still ask
+  EXPECT_TRUE(texts(parse(off.handle({"GET", "/v1/complete?q=foxes+jugernaut", ""})), "global").empty());
+  EXPECT_EQ(texts(parse(off.handle({"GET", "/v1/complete?q=foxes+jugernaut&typo=1", ""})), "global").size(), 1u);
+}
+
+TEST_F(ApiFixture, StatsCountWhatTheNewFeaturesDid) {
+  add("red foxes jump", 5);
+  add("foxes juggernaut", 2);
+  call("GET", "/v1/complete?q=foxes+ju");              // an infix match
+  call("GET", "/v1/complete?q=foxes+jugernaut");        // rescued by a one-letter-off match
+  call("GET", "/v1/complete?q=zzz+yyy+xxx+www");        // nothing
+  call("GET", "/v1/complete?q=nothing+red+foxes+ju");   // a shorter tail finds it
+  const auto s = parse(call("GET", "/v1/stats"));
+  EXPECT_GE(s.at("infix_requests").as_int64(), 1);
+  EXPECT_GE(s.at("fuzzy_requests").as_int64(), 1);
+  EXPECT_GE(s.at("no_result").as_int64(), 1);
+  EXPECT_GE(s.at("tail_requests").as_int64(), 1);
+  EXPECT_GE(s.at("tail_rescued").as_int64(), 1);
+  EXPECT_GT(s.at("infix_postings").as_int64(), 0);
+  EXPECT_GT(s.at("infix_bytes").as_int64(), 0);
+  EXPECT_TRUE(s.as_object().contains("exact_scans"));
 }

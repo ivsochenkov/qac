@@ -163,14 +163,14 @@ WordId Index::intern_word(std::string_view encoded) {
   word_arena_.append(encoded.data(), encoded.size());
   word_weight_.push_back(0);
   words_.insert_ks(encoded.data(), encoded.size(), id);
+  if (infix_) postings_.emplace_back();
   return id;
 }
 
-std::vector<WordId> Index::intern_all(const std::vector<std::string_view>& words) {
-  std::vector<WordId> ids;
+void Index::intern_all(const std::vector<std::string_view>& words, std::vector<WordId>& ids) {
+  ids.clear();
   ids.reserve(words.size());
   for (const auto& w : words) ids.push_back(intern_word(w));
-  return ids;
 }
 
 QueryId Index::new_query(const std::vector<WordId>& ids) {
@@ -179,6 +179,12 @@ QueryId Index::new_query(const std::vector<WordId>& ids) {
   query_off_.push_back(query_arena_.size());
   query_arena_.push_back(static_cast<std::uint32_t>(ids.size()));
   query_arena_.insert(query_arena_.end(), ids.begin(), ids.end());
+  if (infix_) {
+    qfreq_.push_back(0);
+    const std::size_t indexed = std::min<std::size_t>(ids.size(), 255);
+    for (std::size_t i = 0; i < indexed; ++i)
+      postings_[ids[i]].push_back(Posting{id, static_cast<std::uint8_t>(i)});
+  }
   return id;
 }
 
@@ -198,6 +204,7 @@ void Index::bump_global(QueryVal& q, const std::vector<WordId>& ids, std::uint32
   q.freq = sat_add(before, count);
   if (before == 0 && q.freq > 0) ++global_queries_;
   weight_add(ids.data(), ids.size(), q.freq - before);
+  if (infix_) qfreq_[q.id] = q.freq;
   if (hot_cfg_.letters != 0 && !ids.empty()) hot_upsert(ids[0], q.id, q.freq);
 }
 
@@ -231,13 +238,19 @@ Index::AddOutcome Index::add_global(const std::vector<std::string_view>& words,
                                     std::uint32_t count) {
   if (words.empty()) throw std::invalid_argument("empty query");
   if (count == 0) throw std::invalid_argument("count must be positive");
-  const std::vector<WordId> ids = intern_all(words);
+  intern_all(words, ids_scratch_);
+  const std::vector<WordId>& ids = ids_scratch_;
 
   AddOutcome out;
-  auto it = queries_.find_ks(ids.data(), ids.size());
-  if (it == queries_.end()) {
-    const QueryId id = new_query(ids);
-    it = queries_.insert_ks(ids.data(), ids.size(), QueryVal{id, 0, 0}).first;
+  // One descent of the trie: insert, and learn whether the query was already there.
+  auto [it, inserted] = queries_.insert_ks(ids.data(), ids.size(), QueryVal{kNoQuery, 0, 0});
+  if (inserted) {
+    try {
+      it.value().id = new_query(ids);
+    } catch (...) {
+      queries_.erase(it);
+      throw;
+    }
     out.created = true;
   }
   QueryVal& q = it.value();
@@ -252,20 +265,25 @@ Index::AddOutcome Index::add_user(std::uint32_t user, const std::vector<std::str
                                   bool also_global) {
   if (words.empty()) throw std::invalid_argument("empty query");
   if (count == 0) throw std::invalid_argument("count must be positive");
-  const std::vector<WordId> ids = intern_all(words);
+  intern_all(words, ids_scratch_);
+  const std::vector<WordId>& ids = ids_scratch_;
 
   AddOutcome out;
-  auto qit = queries_.find_ks(ids.data(), ids.size());
-  if (qit == queries_.end()) {
-    const QueryId id = new_query(ids);
-    qit = queries_.insert_ks(ids.data(), ids.size(), QueryVal{id, 0, 0}).first;
+  auto [qit, inserted] = queries_.insert_ks(ids.data(), ids.size(), QueryVal{kNoQuery, 0, 0});
+  if (inserted) {
+    try {
+      qit.value().id = new_query(ids);
+    } catch (...) {
+      queries_.erase(qit);
+      throw;
+    }
     out.created = true;
   }
   QueryVal& q = qit.value();
 
   const std::uint32_t slot = user_slot(user, true);
-  std::vector<std::uint32_t> ukey;
-  ukey.reserve(ids.size() + 1);
+  std::vector<std::uint32_t>& ukey = ukey_scratch_;
+  ukey.clear();
   ukey.push_back(slot);
   ukey.insert(ukey.end(), ids.begin(), ids.end());
 
@@ -297,6 +315,7 @@ bool Index::remove_global(QueryId id) {
   weight_sub(w, n, q.freq);
   q.freq = 0;
   --global_queries_;
+  if (infix_) qfreq_[id] = 0;
   if (hot_cfg_.letters != 0 && n > 0) hot_erase(w[0], id);
   drop_if_unused(it);
   return true;
@@ -375,28 +394,56 @@ std::vector<WordId> Index::candidate_words(std::string_view partial, const ScanL
   return out;
 }
 
-std::vector<Index::Hit> Index::top_global(const std::vector<WordId>& prefix,
-                                          std::string_view partial, std::size_t n,
-                                          const ScanLimits& limits, ScanStats& stats,
-                                          GlobalRank rank) const {
-  if (n == 0 || (prefix.empty() && partial.empty())) return {};
+Index::Hit Index::average_hit(QueryId id, std::uint32_t freq) const {
+  Hit h{id, freq, 0, 0, 0};
+  std::size_t cnt = 0;
+  const std::uint32_t* w = query_words(id, cnt);
+  for (std::size_t i = 0; w != nullptr && i < cnt; ++i) {
+    const std::uint64_t x = word_weight_[w[i]];
+    h.word_sum = h.word_sum > kMaxU64 - x ? kMaxU64 : h.word_sum + x;  // saturating
+  }
+  h.words = static_cast<std::uint32_t>(cnt);
+  return h;
+}
 
-  // A partial first word of a few letters is the most expensive shape to scan; the
-  // hot-prefix table answers it exactly (see enable_hot_prefixes).
-  if (rank == GlobalRank::Frequency && prefix.empty() && hot_cfg_.letters != 0 &&
-      partial.size() <= hot_cfg_.letters && n <= hot_cfg_.top) {
+std::vector<Index::Hit> Index::top_global(const std::vector<WordId>& prefix, std::string_view partial,
+                                          std::size_t n, const ScanLimits& limits, ScanStats& stats,
+                                          GlobalRank rank) const {
+  return top_global_impl(prefix, partial, nullptr, n, limits, stats, rank);
+}
+
+std::vector<Index::Hit> Index::top_global_words(const std::vector<WordId>& prefix,
+                                                const std::vector<WordId>& words, std::size_t n,
+                                                const ScanLimits& limits, ScanStats& stats,
+                                                GlobalRank rank) const {
+  if (words.empty()) return {};
+  return top_global_impl(prefix, std::string_view(), &words, n, limits, stats, rank);
+}
+
+std::vector<Index::Hit> Index::top_global_impl(const std::vector<WordId>& prefix, std::string_view partial,
+                                               const std::vector<WordId>* fixed, std::size_t n,
+                                               const ScanLimits& limits, ScanStats& stats,
+                                               GlobalRank rank) const {
+  if (n == 0 || (!fixed && prefix.empty() && partial.empty())) return {};
+
+  // The most expensive shapes to scan, answered from precomputed lists (see enable_hot_prefixes):
+  // one to a few letters of a first word, and a complete first word with nothing after it.
+  if (!fixed && hot_cfg_.letters != 0 && n <= hot_cfg_.top) {
     std::vector<Hit> hot;
-    if (hot_lookup(partial, n, hot)) {
-      stats.hot = true;
-      return hot;
+    if (prefix.empty() && partial.size() <= hot_cfg_.letters) {
+      const auto it = hot_.find(hot_key(partial.data(), partial.size()));
+      if (hot_answer(it == hot_.end() ? nullptr : &it->second, n, rank, hot, stats)) return hot;
+    } else if (prefix.size() == 1 && partial.empty() && hot_cfg_.head_words != 0) {
+      const auto it = hot_.find(head_key(prefix[0]));
+      if (it != hot_.end() && hot_answer(&it->second, n, rank, hot, stats)) return hot;
     }
   }
 
-  // A partial last word is resolved through the dictionary (candidate_words), which is the
-  // expensive part of the lookup. If no stored query starts with the complete words in front
+  // A word after complete words is resolved through the dictionary (candidate_words), which is
+  // the expensive part of the lookup. If no stored query starts with the complete words in front
   // of it, nothing can match, whatever the word: one probe of the trie saves all of that. (The
   // tail fallback relies on this: its shorter lookups often match nothing.)
-  if (!prefix.empty() && !partial.empty()) {
+  if (!prefix.empty() && (fixed || !partial.empty())) {
     const auto probe = queries_.equal_prefix_range_ks(prefix.data(), prefix.size());
     if (probe.first == probe.second) return {};
   }
@@ -404,8 +451,8 @@ std::vector<Index::Hit> Index::top_global(const std::vector<WordId>& prefix,
   std::size_t budget = limits.max_visited;
 
   // Walks the candidates and offers each live global query to `top`, built by `make_hit`.
-  // Returns false once the budget is exhausted.
-  const auto search = [&](auto& top, auto&& make_hit) {
+  // Returns the best of them.
+  const auto run = [&](auto top, auto&& make_hit) {
     const auto scan = [&](const std::vector<std::uint32_t>& key) {
       auto range = queries_.equal_prefix_range_ks(key.data(), key.size());
       for (auto it = range.first; it != range.second; ++it) {
@@ -423,40 +470,216 @@ std::vector<Index::Hit> Index::top_global(const std::vector<WordId>& prefix,
       return true;
     };
 
-    if (partial.empty()) {
+    if (!fixed && partial.empty()) {
       scan(prefix);
-    } else {
-      // The word being typed has no id yet: probe the trie once for each of the
-      // most frequent dictionary words that start with it.
-      const std::vector<WordId> cands = candidate_words(partial, limits, stats);
-      std::vector<std::uint32_t> key(prefix);
-      key.push_back(0);
-      for (WordId c : cands) {
-        key.back() = c;
-        if (!scan(key)) break;
+      return top;
+    }
+
+    // A small subtree is cheaper to scan whole than to resolve through the dictionary, and the
+    // answer is exact: every query whose next word starts with the typed letters is seen. (When
+    // the subtree turns out to be big, what was scanned is dropped and not counted against the
+    // budget.)
+    if (!fixed && !prefix.empty() && limits.exact_scan > 0) {
+      const std::size_t cap = std::min(limits.exact_scan, budget);
+      auto range = queries_.equal_prefix_range_ks(prefix.data(), prefix.size());
+      auto local = top;
+      std::size_t seen = 0;
+      bool whole = true;
+      for (auto it = range.first; it != range.second; ++it) {
+        if (seen == cap) {
+          whole = false;
+          break;
+        }
+        ++seen;
+        const QueryVal& v = it.value();
+        if (v.freq == 0) continue;
+        std::size_t cnt = 0;
+        const std::uint32_t* w = query_words(v.id, cnt);
+        if (w == nullptr || cnt <= prefix.size()) continue;
+        const std::string_view next = word(w[prefix.size()]);
+        if (next.size() < partial.size() || next.compare(0, partial.size(), partial) != 0) continue;
+        local.push(make_hit(v));
+      }
+      stats.visited += seen;
+      if (whole) {
+        stats.exact = true;
+        stats.scanned += seen;
+        budget -= seen;
+        return local;
       }
     }
+
+    // The word being typed has no id yet: probe the trie once for each of the most frequent
+    // dictionary words that start with it (or for the words that were given).
+    std::vector<WordId> found;
+    if (!fixed) found = candidate_words(partial, limits, stats);
+    const std::vector<WordId>& cands = fixed ? *fixed : found;
+    std::vector<std::uint32_t> key(prefix);
+    key.push_back(0);
+    for (WordId c : cands) {
+      key.back() = c;
+      if (!scan(key)) break;
+    }
+    return top;
   };
 
-  if (rank == GlobalRank::AverageWordFrequency) {
-    TopK<AvgBetter> top(n);
-    search(top, [this](const QueryVal& v) {
-      Hit h{v.id, v.freq, 0, 0, 0};
-      std::size_t cnt = 0;
-      const std::uint32_t* w = query_words(v.id, cnt);
-      for (std::size_t i = 0; w != nullptr && i < cnt; ++i) {
-        const std::uint64_t x = word_weight_[w[i]];
-        h.word_sum = h.word_sum > kMaxU64 - x ? kMaxU64 : h.word_sum + x;  // saturating
-      }
-      h.words = static_cast<std::uint32_t>(cnt);
-      return h;
-    });
-    return top.take();
-  }
+  if (rank == GlobalRank::AverageWordFrequency)
+    return run(TopK<AvgBetter>(n), [this](const QueryVal& v) { return average_hit(v.id, v.freq); }).take();
+  return run(TopK<GlobalBetter>(n), [](const QueryVal& v) { return Hit{v.id, v.freq, 0, 0, 0}; }).take();
+}
 
-  TopK<GlobalBetter> top(n);
-  search(top, [](const QueryVal& v) { return Hit{v.id, v.freq, 0, 0, 0}; });
-  return top.take();
+// ---------------------------------------------------------------- infix, fuzzy
+
+void Index::enable_infix_index(bool on) {
+  postings_ = {};
+  qfreq_ = {};
+  infix_ = false;
+  if (!on) return;
+  infix_ = true;
+  postings_.assign(word_off_.size(), {});
+  qfreq_.assign(query_off_.size(), 0);
+
+  // Count first, so that every list is allocated once, at its final size.
+  std::vector<std::uint32_t> counts(word_off_.size(), 0);
+  for (QueryId id = 1; id < query_off_.size(); ++id) {
+    std::size_t n = 0;
+    const std::uint32_t* w = query_words(id, n);
+    for (std::size_t i = 0; w != nullptr && i < std::min<std::size_t>(n, 255); ++i) ++counts[w[i]];
+  }
+  for (std::size_t w = 0; w < postings_.size(); ++w) postings_[w].reserve(counts[w]);
+  for (QueryId id = 1; id < query_off_.size(); ++id) {
+    std::size_t n = 0;
+    const std::uint32_t* w = query_words(id, n);
+    for (std::size_t i = 0; w != nullptr && i < std::min<std::size_t>(n, 255); ++i)
+      postings_[w[i]].push_back(Posting{id, static_cast<std::uint8_t>(i)});
+  }
+  for (auto it = queries_.begin(); it != queries_.end(); ++it) qfreq_[it.value().id] = it.value().freq;
+}
+
+std::vector<Index::Hit> Index::top_infix(const std::vector<WordId>& phrase, std::string_view partial,
+                                         std::size_t n, const ScanLimits& limits, ScanStats& stats,
+                                         GlobalRank rank) const {
+  if (!infix_ || n == 0 || phrase.empty()) return {};
+
+  // The rarest word of the phrase drives the scan.
+  std::size_t drive = 0, fewest = std::numeric_limits<std::size_t>::max();
+  for (std::size_t i = 0; i < phrase.size(); ++i) {
+    const std::size_t size = phrase[i] < postings_.size() ? postings_[phrase[i]].size() : 0;
+    if (size < fewest) {
+      fewest = size;
+      drive = i;
+    }
+  }
+  if (fewest == 0) return {};
+
+  const auto run = [&](auto top, auto&& make_hit) {
+    std::size_t budget = limits.max_visited;
+    QueryId matched = kNoQuery;  // the last query that matched: its later occurrences are not looked at
+    for (const Posting& p : postings_[phrase[drive]]) {
+      if (budget == 0) {
+        stats.truncated = true;
+        break;
+      }
+      --budget;
+      ++stats.visited;
+      ++stats.scanned;
+      const QueryId qid = p.query;
+      if (qid == matched || qid >= qfreq_.size()) continue;
+      const std::uint32_t freq = qfreq_[qid];
+      if (freq == 0) continue;
+      if (p.pos < drive) continue;
+      const std::size_t start = p.pos - drive;
+      if (start == 0) continue;  // at the start of a query: the start-of-query lookups find it
+      std::size_t cnt = 0;
+      const std::uint32_t* w = query_words(qid, cnt);
+      if (w == nullptr || start + phrase.size() > cnt) continue;
+      bool same = true;
+      for (std::size_t t = 0; t < phrase.size() && same; ++t) same = w[start + t] == phrase[t];
+      if (!same) continue;
+      if (!partial.empty()) {
+        if (start + phrase.size() >= cnt) continue;
+        const std::string_view next = word(w[start + phrase.size()]);
+        if (next.size() < partial.size() || next.compare(0, partial.size(), partial) != 0) continue;
+      }
+      Hit h = make_hit(qid, freq);
+      h.from = static_cast<std::uint32_t>(start);
+      top.push(h);
+      matched = qid;
+    }
+    return top;
+  };
+
+  if (rank == GlobalRank::AverageWordFrequency)
+    return run(TopK<AvgBetter>(n), [this](QueryId id, std::uint32_t f) { return average_hit(id, f); }).take();
+  return run(TopK<GlobalBetter>(n), [](QueryId id, std::uint32_t f) { return Hit{id, f, 0, 0, 0}; }).take();
+}
+
+std::vector<WordId> Index::fuzzy_candidates(std::string_view partial, unsigned letters,
+                                            const ScanLimits& limits, ScanStats& stats) const {
+  std::vector<WordId> out;
+  if (partial.size() < 3 || letters == 0) return out;
+
+  struct Found {
+    std::uint64_t weight;
+    WordId id;
+  };
+  std::vector<Found> found;
+  std::size_t probes = 0;
+  std::string variant;
+  // Looks the variant up as a prefix of dictionary words. False: the probe budget is gone.
+  const auto probe = [&]() {
+    if (variant == partial) return true;
+    if (probes >= limits.max_typo_probes) {
+      stats.truncated = true;
+      return false;
+    }
+    ++probes;
+    ++stats.visited;
+    auto range = words_.equal_prefix_range_ks(variant.data(), variant.size());
+    std::size_t taken = 0;
+    for (auto it = range.first; it != range.second && taken < 8; ++it, ++taken) {
+      const WordId id = it.value();
+      if (word_weight_[id] != 0) found.push_back({word_weight_[id], id});
+    }
+    return true;
+  };
+
+  const std::size_t len = partial.size();
+  for (std::size_t i = 0; i < len; ++i) {  // one letter deleted
+    variant.assign(partial.substr(0, i));
+    variant.append(partial.substr(i + 1));
+    if (!probe()) goto done;
+  }
+  for (std::size_t i = 0; i + 1 < len; ++i) {  // two neighbours swapped
+    if (partial[i] == partial[i + 1]) continue;
+    variant.assign(partial);
+    std::swap(variant[i], variant[i + 1]);
+    if (!probe()) goto done;
+  }
+  for (std::size_t i = 0; i < len; ++i) {  // one letter replaced
+    for (unsigned c = 1; c <= letters; ++c) {
+      if (static_cast<char>(c) == partial[i]) continue;
+      variant.assign(partial);
+      variant[i] = static_cast<char>(c);
+      if (!probe()) goto done;
+    }
+  }
+  for (std::size_t i = 0; i <= len; ++i) {  // one letter added
+    for (unsigned c = 1; c <= letters; ++c) {
+      variant.assign(partial.substr(0, i));
+      variant.push_back(static_cast<char>(c));
+      variant.append(partial.substr(i));
+      if (!probe()) goto done;
+    }
+  }
+done:
+  std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) {
+    return a.weight != b.weight ? a.weight > b.weight : a.id < b.id;
+  });
+  found.erase(std::unique(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.id == b.id; }),
+              found.end());
+  for (std::size_t i = 0; i < found.size() && out.size() < limits.max_candidates; ++i) out.push_back(found[i].id);
+  return out;
 }
 
 std::vector<Index::Hit> Index::top_user(std::uint32_t user, const std::vector<WordId>& prefix,
@@ -510,6 +733,34 @@ struct HotBetter {
   }
 };
 
+// A list is the exact best items.size() queries of its set, and `complete` says it is the
+// whole set. A query that was added or raised goes in if it beats the worst member (or the list
+// is complete); one that was removed only shortens it (what is left is still exact); the list
+// is cut at `cap`.
+template <class List, class Item>
+void list_upsert(List& list, const Item& item, std::size_t cap) {
+  const HotBetter better;
+  auto& items = list.items;
+  const auto cur = std::find_if(items.begin(), items.end(), [&](const Item& x) { return x.id == item.id; });
+  if (cur != items.end()) {
+    items.erase(cur);  // a member whose frequency rose: put it back at its new place
+  } else if (!list.complete && (items.empty() || !better(item, items.back()))) {
+    return;  // not among the best items.size() queries: the list stays exact as it is
+  }
+  items.insert(std::lower_bound(items.begin(), items.end(), item, better), item);
+  if (items.size() > cap) {
+    items.pop_back();
+    list.complete = false;
+  }
+}
+
+template <class List>
+void list_erase(List& list, QueryId id) {
+  auto& items = list.items;
+  const auto cur = std::find_if(items.begin(), items.end(), [&](const auto& x) { return x.id == id; });
+  if (cur != items.end()) items.erase(cur);
+}
+
 }  // namespace
 
 std::uint64_t Index::hot_key(const char* p, std::size_t len) noexcept {
@@ -526,10 +777,28 @@ void Index::enable_hot_prefixes(const HotPrefixConfig& cfg) {
   }
   hot_cfg_.letters = std::min(cfg.letters, kMaxHotLetters);
   hot_cfg_.top = cfg.top;
+  hot_cfg_.head_words = cfg.head_words;
 
   const std::size_t cap = hot_capacity();
   const HotBetter better;
-  std::unordered_map<std::uint64_t, std::size_t> total;  // members seen per prefix
+  tsl::robin_map<std::uint64_t, std::size_t, HotKeyHash> total;  // members seen per list
+
+  // Offers an item to the list under `key`: a bounded heap whose front is the worst kept item.
+  const auto offer = [&](std::uint64_t key, const HotItem& item) {
+    ++total[key];
+    auto& items = hot_[key].items;
+    if (items.size() < cap) {
+      items.push_back(item);
+      std::push_heap(items.begin(), items.end(), better);
+    } else if (better(item, items.front())) {
+      std::pop_heap(items.begin(), items.end(), better);
+      items.back() = item;
+      std::push_heap(items.begin(), items.end(), better);
+    }
+  };
+
+  std::vector<std::uint64_t> head_freq;  // per word: frequency of the queries that start with it
+  if (hot_cfg_.head_words != 0) head_freq.assign(word_off_.size(), 0);
 
   for (auto it = queries_.begin(); it != queries_.end(); ++it) {
     const QueryVal& v = it.value();
@@ -540,24 +809,34 @@ void Index::enable_hot_prefixes(const HotPrefixConfig& cfg) {
     const std::string_view first = word(w[0]);
     const HotItem item{v.freq, v.id};
     const std::size_t longest = std::min<std::size_t>(hot_cfg_.letters, first.size());
-    for (std::size_t len = 1; len <= longest; ++len) {
-      const std::uint64_t key = hot_key(first.data(), len);
-      ++total[key];
-      auto& items = hot_[key].items;
-      // A bounded heap whose front is the worst kept item (see TopK).
-      if (items.size() < cap) {
-        items.push_back(item);
-        std::push_heap(items.begin(), items.end(), better);
-      } else if (better(item, items.front())) {
-        std::pop_heap(items.begin(), items.end(), better);
-        items.back() = item;
-        std::push_heap(items.begin(), items.end(), better);
-      }
+    for (std::size_t len = 1; len <= longest; ++len) offer(hot_key(first.data(), len), item);
+    if (!head_freq.empty()) head_freq[w[0]] += v.freq;
+  }
+
+  if (!head_freq.empty()) {
+    // The words that start the most queries get a list of their own, one more pass.
+    std::vector<WordId> order;
+    for (WordId w = 0; w < head_freq.size(); ++w)
+      if (head_freq[w] > 0) order.push_back(w);
+    const std::size_t take = std::min(order.size(), hot_cfg_.head_words);
+    std::nth_element(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(take), order.end(),
+                     [&](WordId a, WordId b) { return head_freq[a] > head_freq[b]; });
+    std::vector<char> is_head(head_freq.size(), 0);
+    for (std::size_t i = 0; i < take; ++i) is_head[order[i]] = 1;
+    for (auto it = queries_.begin(); it != queries_.end(); ++it) {
+      const QueryVal& v = it.value();
+      if (v.freq == 0) continue;
+      std::size_t n = 0;
+      const std::uint32_t* w = query_words(v.id, n);
+      if (w == nullptr || n == 0 || !is_head[w[0]]) continue;
+      offer(head_key(w[0]), HotItem{v.freq, v.id});
     }
   }
-  for (auto& kv : hot_) {
-    std::sort(kv.second.items.begin(), kv.second.items.end(), better);
-    kv.second.complete = total[kv.first] <= cap;
+
+  for (auto it = hot_.begin(); it != hot_.end(); ++it) {
+    auto& list = it.value();
+    std::sort(list.items.begin(), list.items.end(), better);
+    list.complete = total[it.key()] <= cap;
   }
 }
 
@@ -565,24 +844,13 @@ void Index::hot_upsert(WordId first_word, QueryId id, std::uint32_t freq) {
   if (hot_cfg_.letters == 0 || freq == 0) return;
   const std::string_view first = word(first_word);
   const std::size_t cap = hot_capacity();
-  const HotBetter better;
   const HotItem item{freq, id};
   const std::size_t longest = std::min<std::size_t>(hot_cfg_.letters, first.size());
-  for (std::size_t len = 1; len <= longest; ++len) {
-    HotList& list = hot_[hot_key(first.data(), len)];  // a missing prefix is an empty, complete set
-    auto& items = list.items;
-    const auto cur = std::find_if(items.begin(), items.end(),
-                                  [id](const HotItem& x) { return x.id == id; });
-    if (cur != items.end()) {
-      items.erase(cur);  // a member whose frequency rose: put it back at its new place
-    } else if (!list.complete && (items.empty() || !better(item, items.back()))) {
-      continue;  // not among the best items.size() queries: the list stays exact as it is
-    }
-    items.insert(std::lower_bound(items.begin(), items.end(), item, better), item);
-    if (items.size() > cap) {
-      items.pop_back();
-      list.complete = false;
-    }
+  for (std::size_t len = 1; len <= longest; ++len)
+    list_upsert(hot_[hot_key(first.data(), len)], item, cap);  // a missing prefix is an empty, complete set
+  if (hot_cfg_.head_words != 0) {
+    const auto it = hot_.find(head_key(first_word));  // only words that were chosen as heads
+    if (it != hot_.end()) list_upsert(it.value(), item, cap);
   }
 }
 
@@ -593,24 +861,36 @@ void Index::hot_erase(WordId first_word, QueryId id) {
   for (std::size_t len = 1; len <= longest; ++len) {
     const auto it = hot_.find(hot_key(first.data(), len));
     if (it == hot_.end()) continue;
-    auto& items = it->second.items;
-    const auto cur = std::find_if(items.begin(), items.end(),
-                                  [id](const HotItem& x) { return x.id == id; });
-    if (cur != items.end()) items.erase(cur);  // the rest is still the exact top of what is left
-    if (it->second.complete && items.empty()) hot_.erase(it);
+    list_erase(it.value(), id);
+    if (it->second.complete && it->second.items.empty()) hot_.erase(it);
+  }
+  if (hot_cfg_.head_words != 0) {
+    const auto it = hot_.find(head_key(first_word));
+    if (it != hot_.end()) list_erase(it.value(), id);  // a head keeps its (maybe empty) list
   }
 }
 
-bool Index::hot_lookup(std::string_view partial, std::size_t n, std::vector<Hit>& out) const {
+bool Index::hot_answer(const HotList* list, std::size_t n, GlobalRank rank, std::vector<Hit>& out,
+                       ScanStats& stats) const {
   out.clear();
-  const auto it = hot_.find(hot_key(partial.data(), partial.size()));
-  if (it == hot_.end()) return true;  // no query starts with it
-  const HotList& list = it->second;
-  if (!list.complete && list.items.size() < n) return false;  // lost members: scan instead
-  const std::size_t take = std::min(n, list.items.size());
-  out.reserve(take);
-  for (std::size_t i = 0; i < take; ++i)
-    out.push_back(Hit{list.items[i].id, list.items[i].freq, 0, 0, 0});
+  if (list == nullptr) {  // no query starts with it
+    stats.hot = true;
+    return true;
+  }
+  if (!list->complete && list->items.size() < n) return false;  // lost members: scan instead
+  if (rank == GlobalRank::Frequency) {
+    const std::size_t take = std::min(n, list->items.size());
+    out.reserve(take);
+    for (std::size_t i = 0; i < take; ++i) out.push_back(Hit{list->items[i].id, list->items[i].freq, 0, 0, 0});
+  } else {
+    // Ranked by the mean word frequency, among the queries of the list: exact when the list is
+    // the whole set, otherwise the best of the most frequent ones (reported as truncated).
+    TopK<AvgBetter> top(n);
+    for (const auto& item : list->items) top.push(average_hit(item.id, item.freq));
+    out = top.take();
+    if (!list->complete) stats.truncated = true;
+  }
+  stats.hot = true;
   return true;
 }
 
@@ -681,6 +961,10 @@ Index::Stats Index::stats() const {
                   query_off_.size() * 8;
   s.hot_prefixes = hot_.size();
   for (const auto& kv : hot_) s.hot_entries += kv.second.items.size();
+  for (const auto& list : postings_) s.infix_postings += list.size();
+  if (infix_)
+    s.infix_bytes = s.infix_postings * sizeof(Posting) + postings_.size() * sizeof(std::vector<Posting>) +
+                    qfreq_.size() * sizeof(std::uint32_t);
   return s;
 }
 

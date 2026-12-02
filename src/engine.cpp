@@ -88,6 +88,8 @@ class ResultCache {
     }
   }
 
+  bool enabled() const noexcept { return cap_ != 0; }
+
   void clear() {
     std::lock_guard<std::mutex> lock(mu_);
     lru_.clear();
@@ -133,26 +135,23 @@ struct Applied {
 // crash recovery and optimize's catch-up, so all three behave identically.
 Applied apply_record(Index& idx, const WalRecord& r) {
   Applied a;
-  switch (r.op) {
-    case WalOp::AddGlobal: {
-      const std::vector<std::string_view> views(r.words.begin(), r.words.end());
-      a.out = idx.add_global(views, r.count);
+  struct Visitor {
+    Index& idx;
+    Applied& a;
+    void operator()(const wal::AddGlobal& m) const {
+      const std::vector<std::string_view> views(m.words.begin(), m.words.end());
+      a.out = idx.add_global(views, m.count);
       a.ok = true;
-      break;
     }
-    case WalOp::AddUser: {
-      const std::vector<std::string_view> views(r.words.begin(), r.words.end());
-      a.out = idx.add_user(r.user, views, r.count, r.timestamp, r.also_global);
+    void operator()(const wal::AddUser& m) const {
+      const std::vector<std::string_view> views(m.words.begin(), m.words.end());
+      a.out = idx.add_user(m.user, views, m.count, m.timestamp, m.also_global);
       a.ok = true;
-      break;
     }
-    case WalOp::RemoveGlobal:
-      a.ok = idx.remove_global(r.id);
-      break;
-    case WalOp::RemoveUser:
-      a.ok = idx.remove_user(r.user, r.id);
-      break;
-  }
+    void operator()(const wal::RemoveGlobal& m) const { a.ok = idx.remove_global(m.id); }
+    void operator()(const wal::RemoveUser& m) const { a.ok = idx.remove_user(m.user, m.id); }
+  };
+  std::visit(Visitor{idx, a}, r.message);
   return a;
 }
 
@@ -235,21 +234,32 @@ void Engine::open_directory() {
       fs::resize_file(res.torn_path, res.torn_offset, ec);
   }
   last_seq_ = reader.last_seq();
-  enable_hot_prefixes(*idx_);
+  enable_derived_data(*idx_);
 
   wal_ = std::make_unique<WalWriter>(cfg_.data_dir, fp, cfg_.fsync);
   wal_->open_segment(last_seq_ + 1);
 }
 
-void Engine::enable_hot_prefixes(Index& idx) const {
-  if (cfg_.hot_prefix_letters == 0) return;
-  const auto t0 = Clock::now();
-  idx.enable_hot_prefixes({cfg_.hot_prefix_letters, cfg_.hot_prefix_top});
-  const auto s = idx.stats();
-  log_info("hot-prefix table: " + std::to_string(s.hot_prefixes) + " prefixes, " +
-           std::to_string(s.hot_entries) + " entries, " +
-           std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count()) +
-           " ms");
+// The index data that is derived from the queries, not saved: the hot lists and the inverted
+// index. Built after a load or a restart, and for the index that optimize swaps in.
+void Engine::enable_derived_data(Index& idx) const {
+  const auto ms = [](Clock::time_point since) {
+    return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - since).count());
+  };
+  if (cfg_.hot_prefix_letters != 0) {
+    const auto t0 = Clock::now();
+    idx.enable_hot_prefixes({cfg_.hot_prefix_letters, cfg_.hot_prefix_top, cfg_.hot_head_words});
+    const auto s = idx.stats();
+    log_info("hot-prefix table: " + std::to_string(s.hot_prefixes) + " lists, " + std::to_string(s.hot_entries) +
+             " entries, " + ms(t0) + " ms");
+  }
+  if (cfg_.infix) {
+    const auto t0 = Clock::now();
+    idx.enable_infix_index(true);
+    const auto s = idx.stats();
+    log_info("inverted index: " + std::to_string(s.infix_postings) + " postings, " +
+             std::to_string(s.infix_bytes >> 20) + " MiB, " + ms(t0) + " ms");
+  }
 }
 
 void Engine::set_spell_fixer(std::shared_ptr<const SpellFixer> fixer) {
@@ -332,12 +342,44 @@ void Engine::stop_background() {
 
 // ---------------------------------------------------------------- reads
 
-std::string Engine::render_query(const Index& idx, QueryId id) const {
+namespace {
+
+// The lookups of a complete() request (see there). Kept here so that their buffers can be reused.
+struct Tier {
+  std::size_t skip;     // tokens of the input (the typed one last) left out at the front
+  std::size_t matched;  // tokens used
+};
+enum class Kind { Start, Infix, Fuzzy };
+struct Lookup {
+  Tier tier;
+  Kind kind;
+};
+
+// One per thread: the working buffers of complete(), which keep their capacity from request to
+// request, so that a lookup that is answered from a hot list allocates little more than its answer.
+struct CompleteScratch {
+  std::vector<std::string_view> words;
+  std::vector<std::uint32_t> starts;
+  std::vector<std::optional<WordId>> word_ids;
+  std::vector<Tier> tiers;
+  std::vector<Lookup> lookups;
+  std::vector<WordId> ids, fuzzy_words;
+};
+
+bool listed(const std::vector<Suggestion>& list, QueryId id) {
+  for (const auto& s : list)
+    if (s.id == id) return true;
+  return false;
+}
+
+}  // namespace
+
+std::string Engine::render_query(const Index& idx, QueryId id, std::size_t from) const {
   std::size_t n = 0;
   const std::uint32_t* w = idx.query_words(id, n);
   std::string out;
-  for (std::size_t i = 0; i < n; ++i) {
-    if (i) out.push_back(' ');
+  for (std::size_t i = from; i < n; ++i) {
+    if (i > from) out.push_back(' ');
     out += alphabet_.decode_word(idx.word(w[i]));
   }
   return out;
@@ -348,17 +390,25 @@ CompleteResult Engine::complete(const CompleteRequest& req) const {
   ++completes_;
   CompleteResult res;
 
-  // Only the end of an over-long input is used (see TextProcessor::parse_typed).
-  std::vector<std::string> words;
-  std::string partial, detail;
-  bool input_cut = false;
-  const ParseError pe = text_.parse_typed(req.query, words, partial, input_cut, &detail);
+  // Only the end of an over-long input is used (see TextProcessor::parse_typed). The buffers are
+  // reused by every request this thread serves.
+  thread_local ParsedText parsed;
+  std::string detail;
+  const ParseError pe = text_.parse_typed(req.query, parsed, &detail);
   if (pe != ParseError::None) {
     res.status = Status::BadInput;
     res.message = std::string(to_string(pe)) + (detail.empty() ? "" : ": " + detail);
     return res;
   }
-  res.input_truncated = input_cut;
+  res.input_truncated = parsed.truncated;
+
+  thread_local CompleteScratch sc;
+  auto& words = sc.words;  // views into `parsed`, or into `fixed_store`
+  words.assign(parsed.words.begin(), parsed.words.end());
+  const std::string_view partial = parsed.partial;
+  auto& starts = sc.starts;  // where each token starts in the input
+  starts.assign(parsed.starts.begin(), parsed.starts.end());
+  std::vector<std::string> fixed_store;                // corrected words (the views above point here)
 
   const std::size_t tail = req.tail;
   const std::size_t min_tail = tail == 0 ? 0 : std::clamp<std::size_t>(req.min_tail, 1, tail);
@@ -380,17 +430,26 @@ CompleteResult Engine::complete(const CompleteRequest& req) const {
     const std::size_t room = tail == 0 ? words.size() : (partial.empty() ? tail : tail - 1);
     const std::size_t first = words.size() > room ? words.size() - room : 0;
     if (first < words.size()) {
-      const std::vector<std::string> window(words.begin() + static_cast<std::ptrdiff_t>(first),
-                                            words.end());
+      const std::vector<std::string_view> window(words.begin() + static_cast<std::ptrdiff_t>(first), words.end());
       try {
         const std::string fixed = fixer->fix(text_.render(window));
         std::vector<std::string> fixed_words;
         std::string fixed_partial;
         // A correction that leaves the alphabet or yields nothing is ignored.
         if (text_.parse_prefix(fixed + " ", fixed_words, fixed_partial) == ParseError::None &&
-            fixed_partial.empty() && !fixed_words.empty() && fixed_words != window) {
+            fixed_partial.empty() && !fixed_words.empty() &&
+            !std::equal(fixed_words.begin(), fixed_words.end(), window.begin(), window.end())) {
+          fixed_store = std::move(fixed_words);
+          if (fixed_store.size() != window.size()) {
+            // The tokens of the window no longer correspond one to one: they all start where the window did.
+            const std::uint32_t at = first < starts.size() ? starts[first] : 0;
+            std::vector<std::uint32_t> moved(starts.begin(), starts.begin() + static_cast<std::ptrdiff_t>(first));
+            moved.insert(moved.end(), fixed_store.size(), at);
+            if (!partial.empty()) moved.push_back(starts.back());
+            starts = std::move(moved);
+          }
           words.erase(words.begin() + static_cast<std::ptrdiff_t>(first), words.end());
-          words.insert(words.end(), fixed_words.begin(), fixed_words.end());
+          for (const auto& w : fixed_store) words.emplace_back(w);
           std::string shown = text_.render(words);
           if (!partial.empty()) shown += " " + alphabet_.decode_word(partial);
           res.corrected = std::move(shown);
@@ -404,38 +463,58 @@ CompleteResult Engine::complete(const CompleteRequest& req) const {
   std::shared_lock<RWLock> lock(mu_);
   const Index& idx = *idx_;
 
-  std::vector<std::optional<WordId>> word_ids;
-  word_ids.reserve(words.size());
+  auto& word_ids = sc.word_ids;
+  word_ids.clear();
   for (const auto& w : words) word_ids.push_back(idx.find_word(w));
 
-  // The lookups, most specific first: the whole input, then its last `tail` words, one word
+  // The tails, most specific first: the whole input, then its last `tail` words, one word
   // fewer each time, down to `min_tail`. The word being typed counts as the last word. A
   // tail as long as the input would repeat the first lookup and is left out.
-  struct Tier {
-    std::size_t skip;     // words of the input (the typed one last) left out at the front
-    std::size_t matched;  // words used
-  };
   const std::size_t total = words.size() + (partial.empty() ? 0 : 1);
-  std::vector<Tier> tiers{{0, total}};
+  auto& tiers = sc.tiers;
+  tiers.clear();
+  tiers.push_back({0, total});
   if (tail > 0 && total > 1) {
     for (std::size_t k = std::min(tail, total - 1); k >= min_tail; --k) {
       tiers.push_back({total - k, k});
       if (k == 1) break;
     }
   }
+  const auto complete_words = [&](const Tier& t) { return words.size() - std::min(t.skip, words.size()); };
+  // Where a suggestion of this tier starts replacing the input (see Suggestion::matched_from).
+  const auto from_of = [&](const Tier& t) -> std::uint32_t {
+    if (starts.empty() || (t.skip == 0 && !parsed.truncated)) return 0;
+    return starts[std::min(t.skip, starts.size() - 1)];
+  };
 
-  const auto cache_key = [&](const Tier& t) {
+  // The lookups, in the order of their suggestions: for every tail its start-of-query matches,
+  // then (if there is a complete word to anchor it) its infix matches; and, last of all, the
+  // fuzzy ones.
+  auto& lookups = sc.lookups;
+  lookups.clear();
+  const bool infix_on = req.infix && cfg_.infix && idx.infix_enabled();
+  for (const Tier& t : tiers) {
+    lookups.push_back({t, Kind::Start});
+    if (infix_on && complete_words(t) >= 1) lookups.push_back({t, Kind::Infix});
+  }
+  if (req.typo && partial.size() >= 3)
+    for (const Tier& t : tiers) lookups.push_back({t, Kind::Fuzzy});
+
+  const bool score_mode = req.merge == CompleteRequest::Merge::Score;
+  const bool avg = req.rank == Index::GlobalRank::AverageWordFrequency;
+  const auto cache_key = [&](const Lookup& l) {
     std::string key;
-    for (std::size_t i = t.skip; i < words.size(); ++i) {
-      key += words[i];
+    for (std::size_t i = std::min(l.tier.skip, words.size()); i < words.size(); ++i) {
+      key.append(words[i]);
       key.push_back('\0');
     }
     key.push_back('\1');
-    key += partial;
+    key.append(partial);
     key.push_back('\0');
     key += std::to_string(req.n);
     key.push_back('\2');
     key.push_back(static_cast<char>('0' + static_cast<int>(req.rank)));
+    key.push_back(l.kind == Kind::Start ? '\3' : l.kind == Kind::Infix ? '\4' : '\5');
     return key;
   };
 
@@ -444,18 +523,36 @@ CompleteResult Engine::complete(const CompleteRequest& req) const {
   std::size_t user_budget = cfg_.scan.max_user_visited;
   bool global_ran = false, user_ran = false;  // a scan has used the budget (the first always runs)
   bool truncated = false;
-  std::unordered_set<QueryId> seen_global, seen_user;
-  std::vector<WordId> ids;
+  auto& ids = sc.ids;
+  auto& fuzzy_words = sc.fuzzy_words;
+  fuzzy_words.clear();
+  res.global.reserve(std::min<std::size_t>(req.n, 64));
+  bool fuzzy_ready = false;
+  bool first = true, tail_ran = false, first_found = false;
 
-  for (const Tier& t : tiers) {
-    const bool need_global = req.n > 0 && res.global.size() < req.n;
-    const bool need_user = req.user && req.m > 0 && res.user.size() < req.m;
-    if (!need_global && !need_user) break;
+  for (const Lookup& L : lookups) {
+    const Tier& t = L.tier;
+    const bool is_first = first;
+    const std::size_t below = std::max<std::size_t>(1, req.tail_below);
+    const std::size_t cap_g = (is_first || score_mode) ? req.n : std::min(req.n, below);
+    const std::size_t cap_u = is_first ? req.m : std::min(req.m, below);
+    // The fuzzy lookups are a rescue, not a filler: they run only if nothing else found anything.
+    const bool want_global = req.n > 0 && (L.kind == Kind::Fuzzy ? res.global.empty()
+                                                                  : (score_mode || res.global.size() < cap_g));
+    const bool want_user = req.user && req.m > 0 && res.user.size() < cap_u;
+    if (!want_global && !want_user) {
+      if (!first) break;  // nothing more is wanted from any later lookup either
+    }
+    const bool need_global = want_global;
+    const bool need_user = want_user && L.kind == Kind::Start;
+    if (!need_global && !need_user) continue;
+    first = false;
+    if (t.skip > 0) tail_ran = true;
 
     // A lookup with a word the index has never seen cannot match anything.
     ids.clear();
     bool known = true;
-    for (std::size_t i = t.skip; i < words.size(); ++i) {
+    for (std::size_t i = std::min(t.skip, words.size()); i < words.size(); ++i) {
       if (!word_ids[i]) {
         known = false;
         break;
@@ -465,40 +562,68 @@ CompleteResult Engine::complete(const CompleteRequest& req) const {
     if (!known) continue;
 
     if (need_global) {
-      std::string key = cache_key(t);
+      const bool use_cache = cache_->enabled();
+      std::string key;
+      if (use_cache) key = cache_key(L);
       std::vector<Suggestion> hits;
       bool hits_truncated = false;
       ResultCache::Entry entry;
-      if (cache_->get(key, entry)) {
+      if (use_cache && cache_->get(key, entry)) {
         hits = std::move(entry.hits);
         hits_truncated = entry.truncated;
       } else if (global_budget == 0 && global_ran) {
         truncated = true;  // the earlier lookups used it all
       } else {
-        const bool whole_budget = global_budget == cfg_.scan.max_visited;
+        // An infix lookup has a smaller budget of its own (see ScanLimits::max_infix_visited).
+        const std::size_t lookup_cap = L.kind == Kind::Infix ? std::min(cfg_.scan.max_visited, cfg_.scan.max_infix_visited)
+                                                             : cfg_.scan.max_visited;
+        const std::size_t granted = L.kind == Kind::Infix ? std::min(global_budget, cfg_.scan.max_infix_visited)
+                                                          : global_budget;
+        const bool whole_budget = granted == lookup_cap;
         Index::ScanLimits lim = cfg_.scan;
-        lim.max_visited = global_budget;
+        lim.max_visited = granted;
         Index::ScanStats st;
-        const bool avg = req.rank == Index::GlobalRank::AverageWordFrequency;
-        for (const auto& h : idx.top_global(ids, partial, req.n, lim, st, req.rank)) {
-          Suggestion sg{h.id, render_query(idx, h.id), h.freq, 0, std::nullopt, 0};
+        std::vector<Index::Hit> found;
+        if (L.kind == Kind::Start) {
+          found = idx.top_global(ids, partial, req.n, lim, st, req.rank);
+        } else if (L.kind == Kind::Infix) {
+          found = idx.top_infix(ids, partial, req.n, lim, st, req.rank);
+        } else {
+          if (!fuzzy_ready) {
+            Index::ScanStats fs;
+            fuzzy_words = idx.fuzzy_candidates(partial, static_cast<unsigned>(alphabet_.size()), cfg_.scan, fs);
+            truncated = truncated || fs.truncated;
+            fuzzy_ready = true;
+          }
+          found = idx.top_global_words(ids, fuzzy_words, req.n, lim, st, req.rank);
+        }
+        for (const auto& h : found) {
+          Suggestion sg;
+          sg.id = h.id;
+          sg.text = render_query(idx, h.id);
+          sg.freq = h.freq;
           if (avg) sg.score = h.average();
+          sg.infix = L.kind == Kind::Infix;
+          sg.fuzzy = L.kind == Kind::Fuzzy;
+          if (sg.infix) sg.completion = render_query(idx, h.id, h.from);
           hits.push_back(std::move(sg));
         }
         global_ran = true;
         global_budget -= std::min(global_budget, st.scanned);
         if (st.hot) ++hot_lookups_;
+        if (st.exact) ++exact_scans_;
         hits_truncated = st.truncated;
         // A lookup cut short by a budget that earlier lookups had already eaten into must not
         // stand in for the same lookup with a whole budget.
-        if (whole_budget || !st.truncated)
+        if (use_cache && (whole_budget || !st.truncated))
           cache_->put(std::move(key), ResultCache::Entry{hits, st.truncated});
       }
       truncated = truncated || hits_truncated;
       for (auto& h : hits) {
-        if (res.global.size() >= req.n) break;
-        if (!seen_global.insert(h.id).second) continue;  // already listed by a longer lookup
+        if (!score_mode && res.global.size() >= req.n) break;
+        if (listed(res.global, h.id)) continue;  // already listed by a more specific lookup
         h.matched_words = static_cast<std::uint32_t>(t.matched);
+        h.matched_from = from_of(t);
         res.global.push_back(std::move(h));
       }
     }
@@ -512,16 +637,46 @@ CompleteResult Engine::complete(const CompleteRequest& req) const {
         Index::ScanStats st;
         for (const auto& h : idx.top_user(*req.user, ids, partial, req.m, lim, st)) {
           if (res.user.size() >= req.m) break;
-          if (!seen_user.insert(h.id).second) continue;
-          res.user.push_back({h.id, render_query(idx, h.id), h.freq, h.last_used, std::nullopt,
-                              static_cast<std::uint32_t>(t.matched)});
+          if (listed(res.user, h.id)) continue;
+          Suggestion sg;
+          sg.id = h.id;
+          sg.text = render_query(idx, h.id);
+          sg.freq = h.freq;
+          sg.last_used = h.last_used;
+          sg.matched_words = static_cast<std::uint32_t>(t.matched);
+          sg.matched_from = from_of(t);
+          res.user.push_back(std::move(sg));
         }
         user_ran = true;
         user_budget -= std::min(user_budget, st.scanned);
         truncated = truncated || st.truncated;
       }
     }
+    if (is_first) first_found = !res.global.empty() || !res.user.empty();
   }
+
+  if (score_mode) {
+    // frequency x the share of the typed words that matched, halved for an infix and quartered
+    // for a fuzzy match; equal scores by frequency, then by age of the query.
+    const double typed = static_cast<double>(std::max<std::size_t>(total, 1));
+    const auto score = [&](const Suggestion& s) {
+      return static_cast<double>(s.freq) * (static_cast<double>(s.matched_words) / typed) *
+             (s.infix ? 0.5 : 1.0) * (s.fuzzy ? 0.25 : 1.0);
+    };
+    std::stable_sort(res.global.begin(), res.global.end(), [&](const Suggestion& a, const Suggestion& b) {
+      const double sa = score(a), sb = score(b);
+      if (sa != sb) return sa > sb;
+      if (a.freq != b.freq) return a.freq > b.freq;
+      return a.id < b.id;
+    });
+    if (res.global.size() > req.n) res.global.resize(req.n);
+  }
+
+  if (tail_ran) ++tail_requests_;
+  if (tail_ran && !first_found && (!res.global.empty() || !res.user.empty())) ++tail_rescued_;
+  if (std::any_of(res.global.begin(), res.global.end(), [](const Suggestion& s) { return s.infix; })) ++infix_requests_;
+  if (std::any_of(res.global.begin(), res.global.end(), [](const Suggestion& s) { return s.fuzzy; })) ++fuzzy_requests_;
+  if (res.global.empty() && res.user.empty()) ++no_result_;
 
   res.truncated = truncated;
   res.took_us = static_cast<std::uint64_t>(
@@ -531,14 +686,19 @@ CompleteResult Engine::complete(const CompleteRequest& req) const {
 
 // ---------------------------------------------------------------- writes
 
-Result Engine::write_record(WalRecord& rec, AddResult* add) {
+Result Engine::write_record(wal::Message message, AddResult* add) {
   std::unique_lock<RWLock> lock(mu_);
 
   // Cheap pre-check so that no-op removals do not bloat the log.
-  if ((rec.op == WalOp::RemoveGlobal || rec.op == WalOp::RemoveUser) && !idx_->query_alive(rec.id))
-    return {Status::NotFound, "no query with id " + std::to_string(rec.id)};
+  const auto* remove_global = std::get_if<wal::RemoveGlobal>(&message);
+  const auto* remove_user = std::get_if<wal::RemoveUser>(&message);
+  const QueryId removed = remove_global ? remove_global->id : remove_user ? remove_user->id : kNoQuery;
+  if ((remove_global || remove_user) && !idx_->query_alive(removed))
+    return {Status::NotFound, "no query with id " + std::to_string(removed)};
 
+  WalRecord rec;
   rec.seq = last_seq_ + 1;
+  rec.message = std::move(message);
   try {
     wal_->append(rec);  // write-ahead: if this fails the operation did not happen
   } catch (const std::exception& e) {
@@ -555,12 +715,12 @@ Result Engine::write_record(WalRecord& rec, AddResult* add) {
   }
   ++writes_;
 
-  if (rec.op == WalOp::RemoveGlobal || rec.op == WalOp::RemoveUser) {
+  if (remove_global || remove_user) {
     cache_->clear();  // a removed query must not be served from the cache
     if (!a.ok) {
-      return {Status::NotFound, rec.op == WalOp::RemoveGlobal
-                                    ? "query " + std::to_string(rec.id) + " is not in the global pool"
-                                    : "query " + std::to_string(rec.id) + " is not in the user's history"};
+      return {Status::NotFound, remove_global
+                                    ? "query " + std::to_string(removed) + " is not in the global pool"
+                                    : "query " + std::to_string(removed) + " is not in the user's history"};
     }
   }
   if (add != nullptr) {
@@ -586,8 +746,7 @@ AddResult Engine::add_global(std::string_view query, std::uint32_t count) {
     r.message = "count must be positive";
     return r;
   }
-  WalRecord rec;
-  rec.op = WalOp::AddGlobal;
+  wal::AddGlobal rec;
   rec.count = count;
   std::string detail;
   const ParseError pe = text_.parse_query(query, rec.words, &detail);
@@ -597,7 +756,7 @@ AddResult Engine::add_global(std::string_view query, std::uint32_t count) {
     return r;
   }
   r.text = text_.render(rec.words);
-  static_cast<Result&>(r) = write_record(rec, &r);
+  static_cast<Result&>(r) = write_record(std::move(rec), &r);
   return r;
 }
 
@@ -609,8 +768,7 @@ AddResult Engine::add_user(std::uint32_t user, std::string_view query, std::uint
     r.message = "count must be positive";
     return r;
   }
-  WalRecord rec;
-  rec.op = WalOp::AddUser;
+  wal::AddUser rec;
   rec.user = user;
   rec.count = count;
   rec.timestamp = now_unix();
@@ -623,23 +781,16 @@ AddResult Engine::add_user(std::uint32_t user, std::string_view query, std::uint
     return r;
   }
   r.text = text_.render(rec.words);
-  static_cast<Result&>(r) = write_record(rec, &r);
+  static_cast<Result&>(r) = write_record(std::move(rec), &r);
   return r;
 }
 
 Result Engine::remove_global(QueryId id) {
-  WalRecord rec;
-  rec.op = WalOp::RemoveGlobal;
-  rec.id = id;
-  return write_record(rec, nullptr);
+  return write_record(wal::RemoveGlobal{id}, nullptr);
 }
 
 Result Engine::remove_user(std::uint32_t user, QueryId id) {
-  WalRecord rec;
-  rec.op = WalOp::RemoveUser;
-  rec.user = user;
-  rec.id = id;
-  return write_record(rec, nullptr);
+  return write_record(wal::RemoveUser{user, id}, nullptr);
 }
 
 // ---------------------------------------------------------------- maintenance
@@ -682,7 +833,7 @@ MaintenanceResult Engine::run_maintenance(bool compact) {
         info = write_snapshot(tmp, compacted, seq, fp);
         fs::rename(tmp, final_path);
         fsync_directory(cfg_.data_dir);
-        enable_hot_prefixes(compacted);
+        enable_derived_data(compacted);
         idx_ = std::make_unique<Index>(std::move(compacted));
         cache_->clear();
       } else {
@@ -739,7 +890,7 @@ MaintenanceResult Engine::run_maintenance(bool compact) {
         if (loaded.info.last_seq != seq) throw std::runtime_error("optimized snapshot has wrong sequence");
         auto fresh = std::make_unique<Index>(std::move(loaded.index));
         info = loaded.info;
-        enable_hot_prefixes(*fresh);  // before the catch-up: the writes below keep it current
+        enable_derived_data(*fresh);  // before the catch-up: the writes below keep it current
 
         WalReader tail(cfg_.data_dir, fp, seq);
         const auto apply = [&](const WalRecord& r) { apply_record(*fresh, r); };
@@ -798,6 +949,12 @@ EngineStats Engine::stats() const {
   s.cache_misses = cache_->misses();
   s.completes = completes_.load();
   s.hot_lookups = hot_lookups_.load();
+  s.exact_scans = exact_scans_.load();
+  s.tail_requests = tail_requests_.load();
+  s.tail_rescued = tail_rescued_.load();
+  s.infix_requests = infix_requests_.load();
+  s.fuzzy_requests = fuzzy_requests_.load();
+  s.no_result = no_result_.load();
   s.writes = writes_.load();
   s.maintenance_running = maint_running_.load();
   s.uptime_s = static_cast<std::uint64_t>(

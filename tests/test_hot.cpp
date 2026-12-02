@@ -230,12 +230,25 @@ TEST(HotPrefixes, OnlyTheCoveredShapesUseTheTable) {
   global_texts(idx, "apple ", 10, &st);  // no partial word at all
   EXPECT_FALSE(st.hot);
 
-  // the ranking by mean word frequency is not served from it
-  const auto ap = idx.find_word("apple");
-  ASSERT_TRUE(ap.has_value());
-  Index::ScanStats st2;
-  idx.top_global({}, "a", 5, Index::ScanLimits{}, st2, Index::GlobalRank::AverageWordFrequency);
-  EXPECT_FALSE(st2.hot);
+  // the ranking by mean word frequency is answered from the lists too: among their queries, so
+  // exact here, where each list holds its whole set
+  Index plain;
+  for (const char* q : {"apple", "apple pie", "apple juice", "apricot", "banana", "ab"}) add(plain, q, 3);
+  const auto ids_of = [](const std::vector<Index::Hit>& hits) {
+    std::vector<QueryId> ids;
+    for (const auto& h : hits) ids.push_back(h.id);
+    return ids;
+  };
+  for (const char* partial : {"a", "ap", "b"}) {
+    Index::ScanStats st2, st_plain;
+    const auto avg = idx.top_global({}, partial, 5, Index::ScanLimits{}, st2, Index::GlobalRank::AverageWordFrequency);
+    const auto avg_plain =
+        plain.top_global({}, partial, 5, Index::ScanLimits{}, st_plain, Index::GlobalRank::AverageWordFrequency);
+    EXPECT_TRUE(st2.hot) << partial;
+    EXPECT_FALSE(st2.truncated) << partial;
+    EXPECT_FALSE(st_plain.hot);
+    EXPECT_EQ(ids_of(avg), ids_of(avg_plain)) << partial;
+  }
   Index::ScanStats st3;
   idx.top_global({}, "a", 5, Index::ScanLimits{}, st3, Index::GlobalRank::Frequency);
   EXPECT_TRUE(st3.hot);

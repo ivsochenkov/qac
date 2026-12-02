@@ -1,93 +1,95 @@
 # Proposals
 
-What came out of reading the code and measuring it, and was **not** implemented in this change
-(the tail fallback, the handling of long inputs and the hot-prefix table are described in
-`README.md` and `CHANGES.md`). Ordered by how much I expect each to matter; the effort is a
-rough guess. Numbers are from the benchmark in `README.md` unless said otherwise.
+The eight proposals of the previous version of this file are implemented; what they turned
+into, what was measured, and where reality differed from what was written there, comes first.
+What is still open follows. Numbers are from `qac_bench` (synthetic queries, one core) unless
+said otherwise; see `README.md` for the tables and `CHANGES.md` for the list of changes.
 
-## 1. Match the tail anywhere in a stored query, not only at its start
+## What became of the earlier proposals
 
-**Problem.** Everything in the index, the tail fallback included, matches queries that *start
-with* the typed words. `foxes ju` finds `foxes juggernaut` but not `the quick foxes jump`. For
-free-text queries that is often the more natural match.
+| # | proposal | status |
+|---|---|---|
+| 1 | match the tail anywhere in a query | **done**, as a positional inverted index (`infix=1`) |
+| 2 | trigger threshold for the fallback | **done**: `tail_below` |
+| 3 | exact lookups after a complete word | **done**: a subtree of up to 2048 stored queries is scanned whole |
+| 3b | hot lists for other expensive shapes | **done for one complete first word**: `--hot-head-words`; 3 and more letters, and two-word prefixes, are not |
+| 4 | `rank=avg_word_freq` for hot lists | **done**, approximate unless a list is the whole set (then `truncated` is false) |
+| 5 | typo tolerance for the word being typed | **done** as a rescue: one letter, only if nothing was found |
+| 6 | tell the client where the match starts | **done**: `matched_from` (code points) and `completion` |
+| 7 | observability of the fallback | **done**: `tail_requests`, `tail_rescued`, `infix_requests`, `fuzzy_requests`, `no_result`, `exact_scans` |
+| 8 | alternative merge across lookups | **done**: `merge=score` |
 
-**Idea.** Also index every *word suffix* of a stored query: for `the quick foxes jump` the keys
-`quick foxes jump` and `foxes jump` (and `jump`), each pointing at the same query id and counted
-at a lower weight (for example frequency / 4, so exact-start matches still win). The existing
-trie, scan and ranking code can be reused as it is; the fallback tiers would search the suffix
-keys after the start-of-query keys.
+**Corrections to what proposal 1 said.** It estimated that indexing every word suffix of a query
+would cost "roughly 3-4x for the query trie" and suggested windows of at most three words would
+help. Measured on 1M queries of 3.5 words (allocator-measured, keys made unique by appending the
+query id, which my first experiment forgot): suffixes, windows of three words and windows of two
+words all cost 126-131 MiB on top of the 70 MiB query trie, about 2.8x in total. The cost is the
+number of entries (2.5M), not their length, so windows do not save memory. The inverted index costs
+about 17-22 bytes per query (+25-30%), which is why it was chosen.
 
-**Cost.** Memory and training time grow by the mean number of words per query (about 3.5 in the
-benchmark, so roughly 3-4x for the query trie). That is the real decision: if the pool is
-hundreds of millions of queries it may not fit, and an inverted index (word id -> queries
-containing it, intersected for the tail words) is the alternative with a different trade-off:
-less memory, slower lookups. Worth a prototype on real data before choosing. Effort: large.
+**A hypothesis that did not hold.** Profiling training showed 71% of the instructions inside the
+query trie's insert, and the isolated microbenchmark showed `std_map_children` inserting 2.2x
+faster than `flat_map_children` (0.64 s vs 1.43 s per million). In the real insertion path the
+difference was 3% (2.74 s vs 2.83 s best of four), and lookups were 5% slower, so no option was
+added. The time goes to the hash-and-descend work of the trie itself, not to moving children.
 
-## 2. A trigger threshold for the fallback
+## Open
 
-The fallback starts whenever a lookup finds *fewer than N* results, as asked. On the normal mix
-that costs about 7% throughput (measured), but on a deployment with a large N it will run for
-most long inputs. A request parameter such as `tail_below` (run the fallback only if fewer than
-this many were found; default N, 1 means "only when nothing was found") would let a client trade
-quality for latency per request. Effort: small (one more number in the tier loop and the API).
+### 1. Make training faster again: where the time is now
 
-## 3. Make the lookups after a complete word exact and cheaper
+Per million lines (3.5 words each, one core): reading 0.04 s, tokenizing and encoding 0.21 s
+(no heap allocation at all any more), inserting into the index about 2.35 s, writing the snapshot
+about 0.3 s. So 85% is the insertion, and it is the data structure. Ideas, none tried:
+* **Overlap the stages.** A thread that reads and tokenizes into batches while another inserts
+  would hide the 0.25 s of tokenizing (about 8%) and is the only pipeline-shaped saving there is.
+* **Insert in an order that suits the trie.** Sorting a batch of keys before inserting makes the
+  descents share their path. It needs the keys in memory (a batch, not the whole file), and it
+  changes the order of ids, which the snapshot does not care about but the tie order of equal
+  frequencies does ("older id first").
+* **Shard and merge.** Build several indexes from slices of the file and merge them; the merge of two
+  tries is a walk of both. The most promising for a many-core machine, and the largest change.
 
-A partial word after complete words (`new yo`) is resolved through the dictionary: the 64 most
-frequent words starting with `yo` *in the whole pool* are tried under the prefix. A word that is
-rare overall but common after `new` can be missed, so the answer is approximate even when no
-budget runs out. When the prefix has few entries it is better to scan the prefix's subtree once
-and keep the entries whose next word starts with the typed letters; `top_user` already works that
-way. Choosing by the size of the prefix's subtree (one `equal_prefix_range` walk with a cap) gives
-exact answers for small subtrees and keeps the dictionary path for big ones. This is also what
-the tail fallback's shorter lookups would benefit from most. Effort: medium.
+### 2. The inverted index
 
-## 3b. Extend the hot-prefix table to the other expensive shapes
+* **Smaller postings.** Lists sorted by query id compress to about 1-2 bytes per posting with
+  delta + varint coding and a position nibble, 2-3x smaller than the 5 bytes now. Lookups would
+  decode instead of index; worth it only if the pool is large enough for the 22 bytes per query to
+  hurt.
+* **The user's history** is not searched inside queries. Its trie is small, so scanning the user's
+  entries for the phrase (as `top_user` already does for the start) would be enough.
+* **A lone word being typed** has no anchor word, so no inside match; an inverted index over word
+  prefixes (or the candidate words of the partial, as `top_global` does) could serve `min_tail=1`.
+* **Bag of words.** The index can answer "contains all of these words, in any order" by
+  intersecting the lists of the rarest words; the phrase check is then just dropped. Whether that is
+  wanted in an autocomplete (as opposed to a search box) is a product question.
+* **Rare words first.** The scan reads the list of the rarest word of the phrase. For `of the` both
+  lists are huge and the budget cuts the scan; a posting list ordered by the query's frequency
+  (rebuilt periodically, as a hot list is) would let such a scan stop early.
 
-The README's own breakdown after the 1-2 letter shapes: one complete first word (13% of the
-time), 3-letter partial first words (9%), 4+ letters (20%). The same "exact top list that writes
-keep current" construction works for any frequent prefix of the key, not only for letters of the
-first word: for example the top-K lists of the most frequent first words (`weather`, `how to`).
-The table would then be keyed by word ids, bounded by a "top M head words" setting, and the
-maintenance rule in `Index::hot_upsert` / `hot_erase` already handles the invariants. Effort:
-medium; the benefit depends on how skewed real traffic is.
+### 3. Typo rescue
 
-## 4. `rank=avg_word_freq` for the hot lists
+It costs up to 2000 dictionary probes (about 0.3 ms) and only runs when nothing was found, but it
+treats every letter equally. A keyboard-aware cost (neighbouring keys), the ranking of fuzzy matches
+by frequency *and* by how close the form is, and two-error forms for long words would make it
+better; it also does not touch the complete words before the last one (that is `correct=1`).
 
-The hot-prefix table serves only `rank=frequency`, because a list ordered by frequency cannot
-answer the other ordering exactly. If that ranking is used for short prefixes in production, keep
-a second list per prefix ordered by it. The mean word frequency of a query changes whenever *any*
-of its words' weights change, so this list cannot be maintained incrementally the way the
-frequency list is; it would need periodic rebuilds and be approximate between them. Probably
-only worth it if the ranking turns out to be popular. Effort: medium.
+### 4. Hot lists
 
-## 5. Typo tolerance for the word being typed
+The heads cover one complete first word. The next shapes by cost are a complete first word plus one
+or two letters of the second (`weather ne`), three-letter partial first words, and two-word prefixes.
+The same exact-and-maintained construction works for all of them; the question is how many lists
+the traffic justifies. `/v1/stats` has `hot_lookups` and `exact_scans` to see how much is answered
+by them; counting the lookups that still scan, per shape, would say which list to add next.
 
-`correct=1` fixes only complete words (JamSpell needs context and a finished word). The word
-being typed (`red foxs ju`) is matched exactly as a prefix. A bounded edit-distance-1 search among
-the dictionary candidates (deletion/transposition/substitution of one letter, only for words of
-three or more letters) would recover most slips while typing. It multiplies the dictionary work,
-so it should only run when the exact lookup found fewer than N results, like the fallback.
-Effort: medium.
+### 5. Weights of `merge=score`
 
-## 6. Tell the client where the match starts
+The score (frequency x matched share, halved for inside matches, quartered for fuzzy ones) is a
+first guess. It should be fitted to click logs; the weights are three constants in
+`Engine::complete`.
 
-`matched_words` makes a client count words the way the server does (whitespace plus the
-alphabet's `@separators`); the demo page has a copy of that list. A `matched_from` field (offset
-in code points into `q`) would make the replacement a plain `slice`. The tokenizer would have to
-keep token positions, which it does not do today (`parse_typed` re-tokenizes a `u32string`).
-Effort: small to medium; mainly worthwhile if there are several client implementations.
+### 6. The log
 
-## 7. Observability of the fallback
-
-`/v1/stats` has `hot_lookups`; it does not say how often the fallback ran or how deep it went.
-Counters for "requests that used a shorter lookup", per depth, and "requests that still returned
-nothing" would show whether `tail` / `min_tail` are well chosen for real traffic and whether
-proposal 1 is needed. Effort: small.
-
-## 8. Alternative merge across lookups
-
-Results are listed by specificity: every match of the longer lookup precedes any match of a
-shorter one, even a far more frequent one. That is predictable and what was asked for, but a
-score such as `freq * w(matched_words)` (or interleaving) might rank better on real data. It is
-a one-function change in `Engine::complete` once there is a way to evaluate rankings (click logs).
+A record is written with one `write(2)` and, with `--fsync always`, one `fsync` each. Under load,
+group commit (several records, one `fsync`) would raise the write rate without weakening the
+guarantee for the writes that waited. Compression of the records is not worth it: they are about
+20-60 bytes.

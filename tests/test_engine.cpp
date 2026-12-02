@@ -34,11 +34,14 @@ EngineConfig make_config(const TempDir& dir, SnapshotMode mode) {
   return c;
 }
 
+// These helpers look up what starts with the typed text: infix and fuzzy matches have their own tests.
 CompleteResult global(const Engine& e, const std::string& q, std::size_t n = 10) {
   CompleteRequest r;
   r.query = q;
   r.n = n;
   r.m = 0;
+  r.infix = false;
+  r.typo = false;
   return e.complete(r);
 }
 
@@ -776,6 +779,8 @@ CompleteResult ranked_global(const Engine& e, const std::string& q, Index::Globa
   r.n = n;
   r.m = 0;
   r.rank = rank;
+  r.infix = false;
+  r.typo = false;
   return e.complete(r);
 }
 

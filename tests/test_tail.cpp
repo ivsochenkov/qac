@@ -43,6 +43,8 @@ CompleteResult run(const Engine& e, const std::string& q, std::size_t tail = 3,
   r.m = 0;
   r.tail = tail;
   r.min_tail = min_tail;
+  r.infix = false;  // these tests are about the tail; infix and fuzzy matches have their own file
+  r.typo = false;
   return e.complete(r);
 }
 

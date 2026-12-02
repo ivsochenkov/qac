@@ -80,8 +80,7 @@ TrainReport train(const Alphabet& alphabet, const TrainOptions& opt) {
   TrainReport rep;
 
   std::string line;
-  std::vector<std::string> words;
-  std::vector<std::string_view> views;
+  ParsedText parsed;  // one set of buffers for every line: no allocation per line once they have grown
   std::string detail;
   while (std::getline(*in, line)) {
     ++rep.lines;
@@ -106,7 +105,7 @@ TrainReport train(const Alphabet& alphabet, const TrainOptions& opt) {
       continue;
     }
     detail.clear();
-    const ParseError err = text.parse_query(q, words, &detail);
+    const ParseError err = text.parse_query(q, parsed, &detail);
     if (err == ParseError::Empty) {
       ++rep.blank;
       continue;
@@ -115,8 +114,7 @@ TrainReport train(const Alphabet& alphabet, const TrainOptions& opt) {
       reject(detail.empty() ? to_string(err) : std::string(to_string(err)) + ": " + detail);
       continue;
     }
-    views.assign(words.begin(), words.end());
-    index.add_global(views, count);
+    index.add_global(parsed.words, count);
     ++rep.accepted;
     rep.total_count += count;
   }

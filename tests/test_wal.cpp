@@ -23,9 +23,7 @@ constexpr std::uint64_t kFp = 0xABCDEF0123456789ull;
 WalRecord make_add(std::uint64_t seq, const std::string& text, std::uint32_t count = 1) {
   WalRecord r;
   r.seq = seq;
-  r.op = WalOp::AddGlobal;
-  r.count = count;
-  r.words = split(text);
+  r.message = wal::AddGlobal{count, split(text)};
   return r;
 }
 
@@ -46,40 +44,40 @@ void append_bytes(const std::string& path, const std::string& bytes) {
 
 }  // namespace
 
-TEST(WalRecord, RoundTripAllOps) {
-  WalRecord a = make_add(7, "alpha beta", 3);
-  WalRecord b;
-  b.seq = 8;
-  b.op = WalOp::AddUser;
-  b.user = 4000000000u;
-  b.count = 2;
-  b.timestamp = 1700000000u;
-  b.also_global = true;
-  b.words = {"x", "yz"};
-  WalRecord c;
-  c.seq = 9;
-  c.op = WalOp::RemoveGlobal;
-  c.id = 123456;
-  WalRecord d;
-  d.seq = 10;
-  d.op = WalOp::RemoveUser;
-  d.user = 77;
-  d.id = 5;
+// The message structs compare field by field (the production code never needs to).
+namespace qac::wal {
+bool operator==(const AddGlobal& a, const AddGlobal& b) { return a.count == b.count && a.words == b.words; }
+bool operator==(const AddUser& a, const AddUser& b) {
+  return a.user == b.user && a.count == b.count && a.timestamp == b.timestamp &&
+         a.also_global == b.also_global && a.words == b.words;
+}
+bool operator==(const RemoveGlobal& a, const RemoveGlobal& b) { return a.id == b.id; }
+bool operator==(const RemoveUser& a, const RemoveUser& b) { return a.user == b.user && a.id == b.id; }
+}  // namespace qac::wal
 
-  for (const WalRecord* r : {&a, &b, &c, &d}) {
+TEST(WalRecord, RoundTripAllMessages) {
+  const std::vector<WalRecord> records = {
+      make_add(7, "alpha beta", 3),
+      {8, wal::AddUser{4000000000u, 2, 1700000000u, true, {"x", "yz"}}},
+      {9, wal::RemoveGlobal{123456}},
+      {10, wal::RemoveUser{77, 5}},
+  };
+  for (const WalRecord& r : records) {
     std::string payload;
-    encode_wal_payload(*r, payload);
+    encode_wal_payload(r, payload);
     WalRecord back;
     ASSERT_TRUE(decode_wal_payload(payload, back));
-    EXPECT_EQ(back.seq, r->seq);
-    EXPECT_EQ(back.op, r->op);
-    EXPECT_EQ(back.user, r->user);
-    EXPECT_EQ(back.count, r->count);
-    EXPECT_EQ(back.timestamp, r->timestamp);
-    EXPECT_EQ(back.also_global, r->also_global);
-    EXPECT_EQ(back.id, r->id);
-    EXPECT_EQ(back.words, r->words);
+    EXPECT_EQ(back.seq, r.seq);
+    EXPECT_EQ(back.message.index(), r.message.index());
+    EXPECT_TRUE(back.message == r.message);
   }
+}
+
+TEST(WalRecord, WordsAreWrittenCompactly) {
+  // seq (8) + message index (4) + count (4) + word count (1) + per word: length (1) + letters
+  std::string payload;
+  encode_wal_payload(make_add(1, "ab cde"), payload);
+  EXPECT_EQ(payload.size(), 8u + 4 + 4 + 1 + (1 + 2) + (1 + 3));
 }
 
 TEST(WalRecord, DecodeRejectsGarbage) {
@@ -90,7 +88,12 @@ TEST(WalRecord, DecodeRejectsGarbage) {
   encode_wal_payload(make_add(1, "a b"), payload);
   EXPECT_FALSE(decode_wal_payload(payload.substr(0, payload.size() - 1), r));  // truncated
   EXPECT_FALSE(decode_wal_payload(payload + "x", r));                          // trailing bytes
-  payload[8] = 99;                                                             // unknown op
+  payload[8] = 99;                                                             // unknown message kind
+  EXPECT_FALSE(decode_wal_payload(payload, r));
+  // a record without words, or with an empty word, is not valid either
+  encode_wal_payload(WalRecord{1, wal::AddGlobal{1, {}}}, payload);
+  EXPECT_FALSE(decode_wal_payload(payload, r));
+  encode_wal_payload(WalRecord{1, wal::AddGlobal{1, {"a", ""}}}, payload);
   EXPECT_FALSE(decode_wal_payload(payload, r));
 }
 
@@ -104,8 +107,8 @@ TEST(WalLog, WriteAndReadBack) {
   const auto recs = read_all(dir.str());
   ASSERT_EQ(recs.size(), 100u);
   EXPECT_EQ(recs[0].seq, 1u);
-  EXPECT_EQ(recs[99].words.back(), "100");
-  EXPECT_EQ(recs[41].count, 42u);
+  EXPECT_EQ(std::get<wal::AddGlobal>(recs[99].message).words.back(), "100");
+  EXPECT_EQ(std::get<wal::AddGlobal>(recs[41].message).count, 42u);
 }
 
 TEST(WalLog, ReadsAcrossSegmentsAndSkipsCoveredRecords) {
@@ -403,4 +406,59 @@ TEST(SnapshotFile, RejectsForeignFilesAndMissingFiles) {
   { std::ofstream(dir.sub("junk.bin")) << "this is not a snapshot at all, definitely not"; }
   EXPECT_THROW(read_snapshot(dir.sub("junk.bin")), std::runtime_error);
   EXPECT_THROW(read_snapshot(dir.sub("missing.bin")), std::runtime_error);
+}
+
+// ---------------------------------------------------------------- format check
+
+namespace {
+
+// A segment file with a header built by hand, so that a test can write the old format or a log
+// of the other byte order.
+void write_header(const std::string& path, std::uint64_t magic, std::uint32_t probe, bool new_layout) {
+  std::string h;
+  const auto put64 = [&](std::uint64_t v) { h.append(reinterpret_cast<const char*>(&v), 8); };
+  put64(magic);
+  put64(kFp);
+  put64(1);
+  if (new_layout) h.append(reinterpret_cast<const char*>(&probe), 4);
+  const std::uint32_t crc = crc32c(h.data(), h.size());
+  h.append(reinterpret_cast<const char*>(&crc), 4);
+  std::ofstream(path, std::ios::binary | std::ios::trunc) << h;
+}
+
+std::string segment_path(const TempDir& dir) { return (fs::path(dir.str()) / "wal-00000000000000000001.log").string(); }
+
+}  // namespace
+
+TEST(WalFormat, AnOldFormatSegmentIsRejectedWithAClearMessage) {
+  TempDir dir;
+  write_header(segment_path(dir), 0x31304C4157434151ull /* QACWAL01 */, 0, false);  // header only, 28 bytes
+  WalReader reader(dir.str(), kFp, 0);
+  try {
+    reader.read_more([](const WalRecord&) {});
+    FAIL() << "an old-format segment must not be read";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("old log format"), std::string::npos) << e.what();
+    EXPECT_NE(std::string(e.what()).find("QACWAL01"), std::string::npos) << e.what();
+  }
+}
+
+TEST(WalFormat, ALogOfTheOtherByteOrderIsRejected) {
+  TempDir dir;
+  write_header(segment_path(dir), 0x32304C4157434151ull /* QACWAL02 */, 0x04030201u, true);
+  WalReader reader(dir.str(), kFp, 0);
+  try {
+    reader.read_more([](const WalRecord&) {});
+    FAIL() << "a log written with the other byte order must not be read";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("byte order"), std::string::npos) << e.what();
+  }
+}
+
+TEST(WalFormat, ACurrentSegmentIsAccepted) {
+  TempDir dir;
+  write_header(segment_path(dir), 0x32304C4157434151ull, 0x01020304u, true);
+  WalReader::Result res;
+  EXPECT_TRUE(read_all(dir.str(), 0, &res).empty());
+  EXPECT_FALSE(res.torn_tail);
 }

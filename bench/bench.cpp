@@ -91,7 +91,8 @@ int main(int argc, char** argv) {
   std::string rank = "frequency";
   unsigned hot_letters = 2;
   std::size_t tail = 3, min_tail = 2, junk_words = 0;
-  bool short_partials = false;
+  bool short_partials = false, inside = false, no_infix = false, no_typo = false, score = false;
+  std::size_t hot_heads = 1000, exact_scan = Index::ScanLimits{}.exact_scan;
   std::string threads_arg = "1,2,4", dir, alphabet_path = QAC_BENCH_ALPHABET;
   po::options_description d("Options");
   d.add_options()("queries", po::value(&queries)->default_value(queries), "distinct queries to generate")
@@ -106,6 +107,15 @@ int main(int argc, char** argv) {
       ("min-tail", po::value(&min_tail)->default_value(min_tail), "fewest words the tail may shrink to")
       ("junk-words", po::value(&junk_words)->default_value(junk_words),
        "put this many random known words in front of every lookup (a long input that matches nothing as a whole)")
+      ("hot-head-words", po::value(&hot_heads)->default_value(hot_heads),
+       "hot lists for the N first words that start the most queries (0: none)")
+      ("exact-scan", po::value(&exact_scan)->default_value(exact_scan),
+       "a subtree of at most this many queries is scanned whole after complete words (0: never)")
+      ("inside", po::bool_switch(&inside),
+       "type words from the middle of a query (what the inverted index is for)")
+      ("no-infix", po::bool_switch(&no_infix), "no inverted index, no infix matches")
+      ("no-typo", po::bool_switch(&no_typo), "no one-letter-off rescue")
+      ("score", po::bool_switch(&score), "merge=score")
       ("short-partials", po::bool_switch(&short_partials),
        "only look up 1-2 letters of a first word (the shape the hot-prefix table serves)")
       ("dir", po::value(&dir), "working directory (default: a temporary one)")
@@ -176,10 +186,14 @@ int main(int argc, char** argv) {
   ec.snapshot_wal_bytes = 0;
   ec.cache_entries = cache;  // off by default: measure the index, not the cache
   ec.hot_prefix_letters = hot_letters;
+  ec.hot_head_words = hot_heads;
+  ec.scan.exact_scan = exact_scan;
+  ec.infix = !no_infix;
   const auto t1 = Clock::now();
   Engine engine(alphabet, ec);
-  std::printf("load:     %.2f s, resident %.1f MiB, tables %.1f MiB\n", seconds(t1, Clock::now()),
-              static_cast<double>(rss_kib()) / 1024.0, static_cast<double>(engine.stats().index.arena_bytes) / 1048576.0);
+  std::printf("load:     %.2f s, resident %.1f MiB, tables %.1f MiB, inverted index %.1f MiB\n", seconds(t1, Clock::now()),
+              static_cast<double>(rss_kib()) / 1024.0, static_cast<double>(engine.stats().index.arena_bytes) / 1048576.0,
+              static_cast<double>(engine.stats().index.infix_bytes) / 1048576.0);
 
   // ---- lookups: a mix of complete-word prefixes and partial last words ----
   auto make_prefix = [&](std::mt19937_64& r) {
@@ -194,6 +208,23 @@ int main(int argc, char** argv) {
   };
 
   const auto make_typed = [&](std::mt19937_64& r) {
+    if (inside) {
+      // words from the middle of a sample query: one to three complete words and the start of the next
+      for (;;) {
+        const std::string& q = sample_queries[r() % sample_queries.size()];
+        std::vector<std::string> w;
+        std::size_t from = 0;
+        for (std::size_t sp; (sp = q.find(' ', from)) != std::string::npos; from = sp + 1) w.push_back(q.substr(from, sp - from));
+        w.push_back(q.substr(from));
+        if (w.size() < 3) continue;
+        const std::size_t first = 1 + r() % (w.size() - 2);
+        const std::size_t count = 1 + r() % std::min<std::size_t>(3, w.size() - 1 - first);
+        std::string typed;
+        for (std::size_t i = 0; i < count; ++i) typed += w[first + i] + ' ';
+        const std::string& next = w[first + count];
+        return typed + next.substr(0, 1 + r() % next.size());
+      }
+    }
     if (short_partials) {
       const std::string& q = sample_queries[r() % sample_queries.size()];
       return q.substr(0, std::min<std::size_t>(1 + r() % 2, q.find(' ')));
@@ -225,6 +256,9 @@ int main(int argc, char** argv) {
           req.n = 10;
           req.tail = tail;
           req.min_tail = min_tail;
+          req.infix = !no_infix;
+          req.typo = !no_typo;
+          if (score) req.merge = CompleteRequest::Merge::Score;
           if (rank == "avg_word_freq") req.rank = Index::GlobalRank::AverageWordFrequency;
           const auto a = Clock::now();
           const CompleteResult res = engine.complete(req);
@@ -244,9 +278,13 @@ int main(int argc, char** argv) {
                 100.0 * static_cast<double>(empty.load()) / static_cast<double>(all.size()));
   }
 
-  std::printf("(hot-prefix lookups: %llu, hot-prefix table: %llu prefixes)\n",
-              static_cast<unsigned long long>(engine.stats().hot_lookups),
-              static_cast<unsigned long long>(engine.stats().index.hot_prefixes));
+  {
+    const auto st = engine.stats();
+    std::printf("(hot lookups %llu, hot lists %llu; exact subtree scans %llu; requests with infix %llu, fuzzy %llu, tail %llu)\n",
+                static_cast<unsigned long long>(st.hot_lookups), static_cast<unsigned long long>(st.index.hot_prefixes),
+                static_cast<unsigned long long>(st.exact_scans), static_cast<unsigned long long>(st.infix_requests),
+                static_cast<unsigned long long>(st.fuzzy_requests), static_cast<unsigned long long>(st.tail_requests));
+  }
 
   // ---- writes ----
   {

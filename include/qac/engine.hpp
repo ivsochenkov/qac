@@ -71,9 +71,20 @@ struct EngineConfig {
 
   // Precomputed top lists for partial first words of 1..hot_prefix_letters letters (the
   // lookups that cost the most to scan). 0 switches the table off. Requests with n above
-  // hot_prefix_top, and rank=avg_word_freq, are scanned as usual. See Index::enable_hot_prefixes.
+  // hot_prefix_top are scanned as usual. rank=avg_word_freq is answered from the lists too, among
+  // their queries (exact if a list holds the whole set, otherwise `truncated`). See
+  // Index::enable_hot_prefixes.
   unsigned hot_prefix_letters = 2;
   std::size_t hot_prefix_top = 100;
+  // The first words of the most queries also get a hot list (all queries starting with that
+  // word), for a lookup of exactly that word with nothing after it. 0: none.
+  std::size_t hot_head_words = 1000;
+
+  // Infix matching: queries that CONTAIN the typed words, not only start with them, found
+  // through a positional inverted index (see Index::enable_infix_index). It costs memory (about
+  // 5 bytes per word occurrence of the global pool, 4 per query) and start-up time (one pass over
+  // the queries); false spends none and requests asking for infix matches find none.
+  bool infix = true;
 };
 
 struct Suggestion {
@@ -88,6 +99,15 @@ struct Suggestion {
   // matches: the whole input for a normal lookup, fewer for a tail-fallback match. A client
   // that applies the suggestion replaces exactly that many trailing words of what was typed.
   std::uint32_t matched_words = 0;
+  // Where in the input the match starts, in code points from its beginning. A client applies a
+  // suggestion by replacing the input from here on with `completion` (or, if that is empty,
+  // with `text`).
+  std::uint32_t matched_from = 0;
+  // Infix matches only: the words of the query from the place where the typed words matched to
+  // its end. `text` is always the whole query.
+  std::string completion;
+  bool infix = false;  // the typed words were found inside the query, not at its start
+  bool fuzzy = false;  // the word being typed was matched with one letter wrong
 };
 
 struct CompleteRequest {
@@ -109,6 +129,28 @@ struct CompleteRequest {
   // 1..tail.
   std::size_t tail = 3;
   std::size_t min_tail = 2;
+
+  // The fallbacks (a shorter tail, an infix match, a fuzzy match) run only while fewer than this
+  // many global (user) suggestions were found; the first lookup always runs. Default: as many as
+  // were asked for (n, m). 1 means "only if nothing was found". Ignored by Merge::Score.
+  std::size_t tail_below = static_cast<std::size_t>(-1);
+
+  // Also look for queries that contain the typed words after their first word (needs
+  // EngineConfig::infix). Looked for after the start-of-query matches of each tail length.
+  bool infix = true;
+
+  // Last resort: if the word being typed has at least three letters and the lookups above found
+  // nothing at all, retry with one letter of it deleted, swapped with its neighbour, replaced or
+  // added. (A rescue, not a filler: it never adds to suggestions that were found.)
+  bool typo = true;
+
+  // How the lookups are put together. Specific: the more words a lookup matches the earlier its
+  // suggestions come (a start-of-query match before an infix one, both before a fuzzy one), and
+  // the later lookups only fill what is left. Score: every lookup is run and the suggestions are
+  // ordered by frequency x (matched words / typed words), halved for an infix and quartered for
+  // a fuzzy match.
+  enum class Merge : std::uint8_t { Specific, Score };
+  Merge merge = Merge::Specific;
 };
 
 struct CompleteResult : Result {
@@ -146,6 +188,12 @@ struct EngineStats {
   std::uint64_t cache_misses = 0;
   std::uint64_t completes = 0;
   std::uint64_t hot_lookups = 0;  // lookups answered from the hot-prefix table
+  std::uint64_t exact_scans = 0;  // lookups that scanned a small subtree whole instead of the dictionary
+  std::uint64_t tail_requests = 0;   // requests that ran a shorter-tail lookup
+  std::uint64_t tail_rescued = 0;    // ... of which the whole input found nothing, and the fallbacks something
+  std::uint64_t infix_requests = 0;  // requests with at least one infix suggestion
+  std::uint64_t fuzzy_requests = 0;  // requests with at least one fuzzy suggestion
+  std::uint64_t no_result = 0;       // requests that found nothing at all
   std::uint64_t writes = 0;
   std::uint64_t recovered_records = 0;
   bool maintenance_running = false;
@@ -192,12 +240,12 @@ class Engine {
  private:
   MaintenanceResult run_maintenance(bool compact);
   // Logs `rec` and applies it under the exclusive lock; fills `add` for add operations.
-  Result write_record(WalRecord& rec, AddResult* add);
-  std::string render_query(const Index& idx, QueryId id) const;
+  Result write_record(wal::Message message, AddResult* add);
+  std::string render_query(const Index& idx, QueryId id, std::size_t from = 0) const;
   std::string path(const char* name) const;
   void recover();
   void open_directory();  // lock, load snapshot, replay WAL, open the log
-  void enable_hot_prefixes(Index& idx) const;
+  void enable_derived_data(Index& idx) const;
 
   const Alphabet& alphabet_;
   EngineConfig cfg_;
@@ -224,6 +272,8 @@ class Engine {
   std::unique_ptr<ResultCache> cache_;
   mutable std::atomic<std::uint64_t> completes_{0};
   mutable std::atomic<std::uint64_t> hot_lookups_{0};
+  mutable std::atomic<std::uint64_t> exact_scans_{0}, tail_requests_{0}, tail_rescued_{0},
+      infix_requests_{0}, fuzzy_requests_{0}, no_result_{0};
   std::atomic<std::uint64_t> writes_{0};
 
   std::atomic<bool> stop_{false};
